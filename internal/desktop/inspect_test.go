@@ -84,7 +84,7 @@ func TestDirectoryStatesBoundsHungChecks(t *testing.T) {
 		return DirectoryPresent
 	}
 	start := time.Now()
-	got := directoryStates(t.Context(), []string{"/work/a", "/mnt/stale-nfs", "/work/b"}, 50*time.Millisecond, check)
+	got := newDirectoryChecker(check, maxActiveDirectoryChecks).States(t.Context(), []string{"/work/a", "/mnt/stale-nfs", "/work/b"}, 50*time.Millisecond)
 	want := []DirectoryState{DirectoryPresent, DirectoryInaccessible, DirectoryPresent}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("directoryStates() = %v, want %v", got, want)

@@ -176,6 +176,17 @@ describe('app store', () => {
     }
     expect(backend.updateSettings).toHaveBeenCalledTimes(3);
   });
+  it('adopts the window size kept by the backend after a theme change (hide, show, change theme)', async () => {
+    const store = await initialized();
+    // The window was hidden and resized meanwhile: Go saved 800 × 900, the store still has the old size.
+    vi.mocked(backend.updateSettings).mockImplementationOnce(async (sent) => ({
+      ...sent,
+      window: { ...sent.window, width: 800, height: 900 },
+    }));
+    await store.cycleTheme();
+    expect(store.settings.theme).toBe(ThemeMode.ThemeDark);
+    expect(store.settings.window).toMatchObject({ width: 800, height: 900 });
+  });
   it('serializes concurrent updateSettings and cycleTheme and snapshots the draft', async () => {
     const store = await initialized();
     let resolveFirst!: (settings: Settings) => void;

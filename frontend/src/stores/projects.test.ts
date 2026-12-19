@@ -356,4 +356,70 @@ describe('projects store', () => {
       detail: 'not installed',
     });
   });
+
+  it('does not bring back a project removed while a favorite change was pending', async () => {
+    const store = useProjectsStore();
+    store.projects = [project('a'), project('b')];
+    let answerFavorite!: (value: Project) => void;
+    vi.mocked(backend.setFavorite).mockImplementation(
+      () => new Promise((done) => (answerFavorite = done)),
+    );
+    vi.mocked(backend.removeProject).mockResolvedValue();
+    const favorite = store.setFavorite('a', true);
+    const removal = store.remove('a');
+    await Promise.resolve();
+    // The removal waits for the favorite change of the same project.
+    expect(backend.removeProject).not.toHaveBeenCalled();
+    answerFavorite(project('a', { favorite: true }));
+    expect(await favorite).toBe(true);
+    expect(await removal).toBe(true);
+    expect(store.projects).toEqual([project('b')]);
+    expect(store.byId('a')).toBeUndefined();
+  });
+  it('ignores a late update response for a project that is no longer listed', async () => {
+    const store = useProjectsStore();
+    store.projects = [project('a')];
+    let answer!: (value: Project) => void;
+    vi.mocked(backend.updateProject).mockImplementation(
+      () => new Promise((done) => (answer = done)),
+    );
+    const pending = store.update('a', input);
+    await Promise.resolve(); // mutations of one project start in order, asynchronously
+    expect(backend.updateProject).toHaveBeenCalledOnce();
+    store.projects = [project('b')]; // e.g. a reload after the project was removed elsewhere
+    answer(project('a', { name: 'Late' }));
+    await pending;
+    expect(store.projects).toEqual([project('b')]);
+  });
+  it('runs mutations of different projects independently', async () => {
+    const store = useProjectsStore();
+    store.projects = [project('a'), project('b')];
+    vi.mocked(backend.setFavorite).mockImplementation(
+      (id) => new Promise<Project>(() => void id), // never answers
+    );
+    vi.mocked(backend.removeProject).mockResolvedValue();
+    void store.setFavorite('a', true);
+    expect(await store.remove('b')).toBe(true);
+    expect(store.projects).toEqual([project('a')]);
+  });
+  it('continues with later mutations after a failed one', async () => {
+    const store = useProjectsStore();
+    store.projects = [project('a')];
+    vi.mocked(backend.updateProject).mockRejectedValueOnce(new Error('invalid'));
+    vi.mocked(backend.removeProject).mockResolvedValue();
+    await expect(store.update('a', input)).rejects.toThrow('invalid');
+    expect(await store.remove('a')).toBe(true);
+    expect(store.projects).toEqual([]);
+  });
+  it('finds projects through the index after list changes', () => {
+    const store = useProjectsStore();
+    store.projects = Array.from({ length: 1000 }, (_, i) => project(`p${i}`));
+    expect(store.byId('p999')?.id).toBe('p999');
+    store.projects.splice(0, 1);
+    expect(store.byId('p0')).toBeUndefined();
+    expect(store.byId('p1')?.id).toBe('p1');
+    store.select('p500');
+    expect(store.selected?.id).toBe('p500');
+    expect(store.byId('constructor')).toBeUndefined();
+  });
 });

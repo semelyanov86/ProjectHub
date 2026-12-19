@@ -84,6 +84,12 @@ func (s *Service) open(
 	}
 	defer s.endLaunch(p.ID)
 
+	// Check the directory with the bounded checker first: a directory on an
+	// unresponsive mount would otherwise block the launcher's own validation
+	// in a system call that no context can interrupt.
+	if _, answered := s.dirs.State(ctx, p.Path, directoryCheckTimeout); !answered && ctx.Err() == nil {
+		return OpenResult{}, launchError(p, target, fmt.Errorf("%w: %s", ErrDirectoryUnresponsive, p.Path))
+	}
 	if err := s.deps.Launcher.Open(ctx, target, p.Path, preferences(settings)); err != nil {
 		return OpenResult{}, launchError(p, target, err)
 	}
@@ -147,6 +153,10 @@ func launchError(p project.Project, target launcher.Target, err error) error {
 	tool := targetName(target)
 	var message string
 	switch {
+	case errors.Is(err, launcher.ErrLaunchCancelled):
+		message = "Opening was cancelled."
+	case errors.Is(err, ErrDirectoryUnresponsive):
+		message = fmt.Sprintf("The directory %s did not respond. Check that its drive or network share is available.", p.Path)
 	case errors.Is(err, launcher.ErrInvalidTargetPath) && errors.Is(err, fs.ErrNotExist):
 		message = fmt.Sprintf("The directory %s no longer exists. Edit the project to update its location, or remove it.", p.Path)
 	case errors.Is(err, launcher.ErrInvalidTargetPath) && errors.Is(err, fs.ErrPermission):

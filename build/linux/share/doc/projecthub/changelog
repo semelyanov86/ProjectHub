@@ -1,3 +1,15 @@
+projecthub (1.0.1) noble; urgency=medium
+
+  * Fix release: a replacing import applies only the confirmed preview,
+    configuration writes report unconfirmed flushes as warnings, invalid
+    configuration files are never overwritten, cancelled operations start
+    nothing, tray and directory checks are bounded, large catalogs refresh
+    much faster, and the package is built with Go 1.27.5 (GO-2026-7038).
+    The complete upstream change log is published at
+    https://github.com/semelyanov86/ProjectHub/blob/main/CHANGELOG.md
+
+ -- Sergey Emelyanov <semelyanov86@users.noreply.github.com>  Sat, 19 Dec 2026 12:00:00 +0000
+
 projecthub (1.0.0) noble; urgency=medium
 
   * First public release. The complete upstream change log is published at

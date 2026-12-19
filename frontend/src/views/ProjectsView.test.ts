@@ -370,10 +370,25 @@ describe('ProjectsView', () => {
     expect(menuItem('Kitty')).toBeDefined();
     expect(document.body.querySelector('[role="menu"]')?.textContent).not.toContain('Ghostty');
   });
+  it.each(['constructor', '__proto__', 'toString'])(
+    'renders a project whose id is %s before and after inspection',
+    async (id) => {
+      useProjectsStore().projects = [project(id, { name: 'Special' })];
+      render();
+      expect(wrapper!.get(`[data-project-id="${id}"]`).text()).toContain('Special');
+      vi.mocked(backend.inspectProjects).mockResolvedValue([
+        inspection({ projectId: id, path: `/home/dev/${id}` }),
+      ]);
+      await useGitStore().refreshProjects([id]);
+      await nextTick();
+      expect(wrapper!.get(`[data-project-id="${id}"]`).text()).toContain('main');
+    },
+  );
   it('missing directories show a badge, disable all launch items and offer editing', async () => {
-    useGitStore().inspections = {
-      alpha: inspection({ directory: DirectoryState.DirectoryMissing }),
-    };
+    vi.mocked(backend.inspectProjects).mockResolvedValue([
+      inspection({ directory: DirectoryState.DirectoryMissing }),
+    ]);
+    await useGitStore().refreshProjects(['alpha']);
     const view = render();
     expect(row().text()).toContain('Missing');
     await openWith();

@@ -23,6 +23,9 @@ var (
 	ErrLaunchFailed = errors.New("failed to launch application")
 	// ErrUnknownTarget indicates an unsupported launch target.
 	ErrUnknownTarget = errors.New("unknown launch target")
+	// ErrLaunchCancelled indicates the launch request was cancelled before an
+	// application was started; the error also wraps the context's error.
+	ErrLaunchCancelled = errors.New("launch cancelled")
 )
 
 // ValidateProjectDir validates that dirPath is a clean, absolute path pointing to

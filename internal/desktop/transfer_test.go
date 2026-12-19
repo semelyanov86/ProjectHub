@@ -32,7 +32,7 @@ func TestPrepareImportPreview(t *testing.T) {
 func TestApplyImportMerge(t *testing.T) {
 	f := newImportFixture(t)
 	preview := prepareTestImport(t, f.Service)
-	report, err := f.ApplyImport(ImportRequest{Token: preview.Token, Mode: ImportMerge})
+	report, err := f.ApplyImport(t.Context(), ImportRequest{Token: preview.Token, Mode: ImportMerge})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestApplyImportMerge(t *testing.T) {
 	if len(projects) != preview.Current+1 || projects[len(projects)-1].Path != f.imported[1].Path {
 		t.Fatalf("merged projects = %+v", projects)
 	}
-	if _, err := f.ApplyImport(ImportRequest{Token: preview.Token, Mode: ImportMerge}); !errors.Is(err, ErrImportExpired) {
+	if _, err := f.ApplyImport(t.Context(), ImportRequest{Token: preview.Token, Mode: ImportMerge}); !errors.Is(err, ErrImportExpired) {
 		t.Fatalf("reused token error = %v, want ErrImportExpired", err)
 	}
 }
@@ -55,14 +55,14 @@ func TestApplyImportReplaceRequiresConfirmation(t *testing.T) {
 	before := readTestFile(t, f.store.ProjectsPath())
 	preview := prepareTestImport(t, f.Service)
 	request := ImportRequest{Token: preview.Token, Mode: ImportReplace}
-	if _, err := f.ApplyImport(request); !errors.Is(err, ErrConfirmationRequired) {
+	if _, err := f.ApplyImport(t.Context(), request); !errors.Is(err, ErrConfirmationRequired) {
 		t.Fatalf("unconfirmed replace error = %v, want ErrConfirmationRequired", err)
 	}
 	if !bytes.Equal(before, readTestFile(t, f.store.ProjectsPath())) {
 		t.Fatal("unconfirmed replace changed the catalog")
 	}
 	request.ReplaceConfirmed = true
-	report, err := f.ApplyImport(request)
+	report, err := f.ApplyImport(t.Context(), request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestApplyImportExpiredOrDiscarded(t *testing.T) {
 			} else {
 				f.DiscardImport(preview.Token)
 			}
-			if _, err := f.ApplyImport(ImportRequest{Token: preview.Token, Mode: ImportMerge}); !errors.Is(err, ErrImportExpired) {
+			if _, err := f.ApplyImport(t.Context(), ImportRequest{Token: preview.Token, Mode: ImportMerge}); !errors.Is(err, ErrImportExpired) {
 				t.Fatalf("ApplyImport() error = %v, want ErrImportExpired", err)
 			}
 			if !bytes.Equal(before, readTestFile(t, f.store.ProjectsPath())) {
@@ -103,10 +103,10 @@ func TestApplyImportExpiredOrDiscarded(t *testing.T) {
 func TestApplyImportUnknownMode(t *testing.T) {
 	f := newImportFixture(t)
 	preview := prepareTestImport(t, f.Service)
-	if _, err := f.ApplyImport(ImportRequest{Token: preview.Token, Mode: "unknown"}); err == nil {
+	if _, err := f.ApplyImport(t.Context(), ImportRequest{Token: preview.Token, Mode: "unknown"}); err == nil {
 		t.Fatal("unknown import mode succeeded")
 	}
-	if _, err := f.ApplyImport(ImportRequest{Token: preview.Token, Mode: ImportMerge}); err != nil {
+	if _, err := f.ApplyImport(t.Context(), ImportRequest{Token: preview.Token, Mode: ImportMerge}); err != nil {
 		t.Fatalf("invalid mode consumed token: %v", err)
 	}
 }
@@ -137,7 +137,7 @@ func TestApplyImportDirectoryDeletedAfterPreview(t *testing.T) {
 	if err := os.Remove(f.imported[1].Path); err != nil {
 		t.Fatal(err)
 	}
-	report, err := f.ApplyImport(ImportRequest{Token: preview.Token, Mode: ImportMerge})
+	report, err := f.ApplyImport(t.Context(), ImportRequest{Token: preview.Token, Mode: ImportMerge})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +195,7 @@ func TestApplyImportKeepsTokenAfterStorageFailure(t *testing.T) {
 	writeTestFile(t, f.store.ProjectsPath(), []byte("{broken"))
 
 	request := ImportRequest{Token: preview.Token, Mode: ImportReplace, ReplaceConfirmed: true}
-	if _, err := f.ApplyImport(request); err == nil {
+	if _, err := f.ApplyImport(t.Context(), request); err == nil {
 		t.Fatal("ApplyImport() over a corrupted catalog succeeded")
 	}
 	if got := readTestFile(t, f.store.ProjectsPath()); string(got) != "{broken" {
@@ -203,7 +203,7 @@ func TestApplyImportKeepsTokenAfterStorageFailure(t *testing.T) {
 	}
 
 	writeTestFile(t, f.store.ProjectsPath(), original)
-	report, err := f.ApplyImport(request)
+	report, err := f.ApplyImport(t.Context(), request)
 	if err != nil {
 		t.Fatalf("retry with the same token failed: %v", err)
 	}

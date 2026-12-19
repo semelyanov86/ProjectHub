@@ -32,7 +32,14 @@ function preview(overrides: Partial<ImportPreview> = {}): ImportPreview {
 }
 
 function report(overrides: Partial<ImportReport> = {}): ImportReport {
-  return { mode: ImportMode.ImportMerge, added: 3, skipped: null, backupPath: '', ...overrides };
+  return {
+    mode: ImportMode.ImportMerge,
+    added: 3,
+    skipped: null,
+    backupPath: '',
+    stale: false,
+    ...overrides,
+  };
 }
 
 async function openDialog(value: ImportPreview | null = preview()) {
@@ -293,5 +300,41 @@ describe('ImportDialog', () => {
     expect(button('Replace projects').disabled).toBe(true);
     await click('Cancel');
     expect(backend.discardImport).toHaveBeenCalledExactlyOnceWith('next-token');
+  });
+
+  it('asks for a new confirmation when the replace was refused as stale', async () => {
+    const fresh = preview({ token: 'fresh-token', current: 3, eligible: 0 });
+    vi.mocked(backend.applyImport).mockResolvedValueOnce(
+      report({ mode: ImportMode.ImportReplace, added: 0, stale: true, preview: fresh }),
+    );
+    const dialog = await openDialog();
+    await selectMode('replace');
+    await confirmReplace();
+    await click('Replace projects');
+    expect(backend.applyImport).toHaveBeenCalledWith({
+      token: 'import-token',
+      mode: ImportMode.ImportReplace,
+      replaceConfirmed: true,
+    });
+    expect(dialog.emitted('imported')).toBeUndefined();
+    expect(dialog.emitted('previewChanged')).toEqual([[fresh]]);
+    expect(text()).toContain('Nothing was replaced');
+    expect(text()).not.toContain('Imported 0 projects');
+
+    // The parent passes the new preview; replacing needs a new confirmation.
+    await dialog.setProps({ preview: fresh });
+    expect(text()).toContain('Replace — replace all 3 current projects with 0 imported ones');
+    expect(button('Replace projects').disabled).toBe(true);
+    await confirmReplace();
+    vi.mocked(backend.applyImport).mockResolvedValueOnce(
+      report({ mode: ImportMode.ImportReplace, added: 0, backupPath: '/cfg/projects.json.bak' }),
+    );
+    await click('Replace projects');
+    expect(backend.applyImport).toHaveBeenLastCalledWith({
+      token: 'fresh-token',
+      mode: ImportMode.ImportReplace,
+      replaceConfirmed: true,
+    });
+    expect(dialog.emitted('imported')).toHaveLength(1);
   });
 });

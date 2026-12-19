@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-19
+
+### Fixed
+
+- Import: confirming **Replace** no longer applies a preview that became outdated. If the catalog or the imported folders changed after the preview, nothing is replaced and the dialog shows the updated preview for a new confirmation. Expired previews are released from memory.
+- Configuration writes: a failure to flush the directory after the new file is already in place is reported as a warning instead of an error, so the application, the tray and the user no longer see a saved change as failed. An incomplete backup before a replacement aborts the replacement and is reported.
+- Valid JSON of the wrong shape (for example a `projects.json` without a `projects` array, or a top-level array or `null`) is reported as corrupted and is never overwritten by the next change.
+- Export refuses catalogs larger than the import limits (10,000 projects, 10 MiB), and the catalog itself is limited to 10,000 projects, so every export can be imported again.
+- Helper commands that fail (for example `gio open`) no longer leave their child processes running. Editors and terminals started by ProjectHub keep running after it quits.
+- Opening a project, importing and dropping folders stop when the operation is cancelled instead of starting applications or changing the catalog afterwards. Quitting waits briefly for a drop that is being saved.
+- Tray host detection is bounded in time even when the session bus does not answer, and a window hidden to the tray is shown again when the tray host disappears.
+- Directory checks on unresponsive mounts no longer accumulate: checks of the same directory are shared, their number is bounded, and repeated refreshes do not start new ones while old ones are blocked.
+- Project IDs such as `constructor` or `__proto__` no longer break the project list; Git and directory states are dropped when a project is removed or its path changes, and late answers no longer overwrite newer ones.
+- A late answer to an edit or favorite toggle no longer brings back a project that was removed, and changing the theme no longer overwrites the remembered window size with an outdated value.
+
+### Performance
+
+- Refreshing Git and directory states reuses the decoded catalog while `projects.json` is unchanged (the file is still compared on every read, so changes made outside ProjectHub are seen at once) and looks up only the requested projects: a full refresh of 10,000 projects takes about 0.1 s instead of about 6 s. The frontend looks projects up by ID through an index.
+
+### Security
+
+- Log messages leave out file paths and configuration values unless `PROJECTHUB_DEBUG=1` is set.
+- CI and release builds scan the packaged binary and the sources with `govulncheck` and the production npm dependencies with `npm audit`; findings fail the build.
+- Packages are built with Go 1.27.5 (`toolchain go1.27.5` in `go.mod`), which fixes GO-2026-7038 (`encoding/json`, reachable when importing a project list) and the `net/http`, `mime/multipart` and `net/textproto` advisories GO-2026-7052, 7051, 7049, 7039 and 7037. Imports also stop reading at the 10,001st project instead of decoding the whole list first.
+
 ## [1.0.0] - 2026-11-15
 
 First public release.
@@ -34,5 +59,6 @@ First public release.
 - File paths for import and export are chosen in native Go dialogs; the webview never supplies paths to read or write. Exports refuse to overwrite the active configuration files; imports are limited to 10 MiB and 10,000 projects.
 - Configuration writes are atomic (temporary file, `fsync`, rename, directory `fsync`), and corrupted or unsupported configuration files are reported instead of being overwritten.
 
-[Unreleased]: https://github.com/semelyanov86/ProjectHub/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/semelyanov86/ProjectHub/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/semelyanov86/ProjectHub/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/semelyanov86/ProjectHub/releases/tag/v1.0.0

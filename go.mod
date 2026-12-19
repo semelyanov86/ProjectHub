@@ -2,6 +2,8 @@ module github.com/semelyanov86/ProjectHub
 
 go 1.26.0
 
+toolchain go1.27.5
+
 require (
 	github.com/godbus/dbus/v5 v5.2.2
 	github.com/wailsapp/wails/v3 v3.1.0

@@ -46,6 +46,13 @@ const (
 	mainWindowName      = "main"
 	mainWindowMinWidth  = 380
 	mainWindowMinHeight = 480
+	// dropShutdownTimeout bounds how long quitting waits for a drop that is
+	// being processed.
+	dropShutdownTimeout = 2 * time.Second
+	// trayLossGrace is how long the tray host may be gone (for example while
+	// GNOME Shell restarts or an extension is reloaded) before a window hidden
+	// to the tray is shown again.
+	trayLossGrace = 30 * time.Second
 )
 
 func main() {
@@ -80,35 +87,34 @@ Settings and the project catalog are stored in $XDG_CONFIG_HOME/projecthub
 }
 
 func run(version string) {
+	logs := newLogger(os.LookupEnv)
 	configStore, err := config.NewStore("")
 	if err != nil {
-		log.Fatalf("failed to initialize configuration store: %v", err)
+		log.Fatal(logs.message("failed to initialize configuration store", err))
 	}
 
-	initialSettings := loadInitialSettings(configStore)
+	initialSettings := loadInitialSettings(configStore, logs)
 	catalog := project.NewCatalog(configStore, launcher.ValidateProjectDir)
 	desktopService := newDesktopService(configStore, catalog)
+	trayHost := tray.NewHostChecker()
 
-	var mainWindow *application.WebviewWindow
+	// The window is published once the application has started; callbacks
+	// that run earlier (a second launch) are carried out at that point.
+	mainWindow := newWindowHandle(func(window *application.WebviewWindow) {
+		if window.IsMinimised() {
+			window.UnMinimise()
+		}
+		window.Show()
+		window.Focus()
+	})
 	// quitting is set once ProjectHub is shutting down, so the close hook no
 	// longer turns window closes into "hide to tray".
 	var quitting atomic.Bool
 
-	showMainWindow := func() {
-		if mainWindow == nil {
-			return
-		}
-		if mainWindow.IsMinimised() {
-			mainWindow.UnMinimise()
-		}
-		mainWindow.Show()
-		mainWindow.Focus()
-	}
-
 	configService := config.NewServiceWithHook(configStore, func(saved config.Settings) {
-		if mainWindow != nil {
-			mainWindow.SetAlwaysOnTop(saved.Window.AlwaysOnTop)
-		}
+		mainWindow.With(func(window *application.WebviewWindow) {
+			window.SetAlwaysOnTop(saved.Window.AlwaysOnTop)
+		})
 	})
 
 	wailsApp := application.New(application.Options{
@@ -119,7 +125,7 @@ func run(version string) {
 			application.NewService(app.NewService(app.Options{
 				Version:       version,
 				ConfigDir:     configStore.Dir(),
-				TrayAvailable: tray.HostAvailable,
+				TrayAvailable: trayHost.Available,
 			})),
 			application.NewService(configService),
 			application.NewService(desktopService),
@@ -133,26 +139,72 @@ func run(version string) {
 		},
 		// A second launch focuses the running window (also when it is hidden
 		// in the tray) instead of starting another process that could race on
-		// projects.json; the running instance keeps its state.
+		// projects.json; the running instance keeps its state. The listener
+		// starts before the window exists, so the request goes through the
+		// window handle.
 		SingleInstance: &application.SingleInstanceOptions{
 			UniqueID: applicationID,
 			OnSecondInstanceLaunch: func(_ application.SecondInstanceData) {
-				showMainWindow()
+				mainWindow.Show()
 			},
 		},
 	})
-	wailsApp.OnShutdown(func() { quitting.Store(true) })
 
-	windowWidth, windowHeight := config.ResolveInitialWindowSize(initialSettings)
+	window := newMainWindow(wailsApp, initialSettings)
 
-	mainWindow = wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
+	// Writes that replaced a file but could not be confirmed on disk are
+	// reported as successful; the user is told the change may not survive a
+	// crash.
+	configStore.OnDurabilityWarning(func(err error) {
+		logs.Warn("configuration change not confirmed on disk", err)
+		wailsApp.Event.Emit(desktop.EventNotice, desktop.Notice{
+			Level:  desktop.NoticeWarning,
+			Title:  "Change saved, but not confirmed on disk",
+			Detail: "The change may be lost after a crash or power failure. Check free space and permissions of the configuration folder.",
+		})
+	})
+
+	quit := func() {
+		quitting.Store(true)
+		wailsApp.Quit()
+	}
+	systemTray := tray.New(wailsApp, trayIcon, catalog.List, tray.Actions{
+		ShowWindow: mainWindow.Show,
+		OpenSettings: func() {
+			mainWindow.Show()
+			wailsApp.Event.Emit(desktop.EventOpenSettings)
+		},
+		OpenProject: func(id string) {
+			openFromTray(wailsApp, desktopService, catalog, mainWindow.Show, id)
+		},
+		Quit: quit,
+	})
+	configStore.OnProjectsChanged(systemTray.Refresh)
+	systemTray.Start(wailsApp.Context())
+
+	installDropHandler(wailsApp, window, desktopService, &quitting)
+	installCloseHook(wailsApp, window, configStore, trayHost, &quitting, logs)
+
+	wailsApp.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
+		mainWindow.Publish(window)
+		go watchTrayHost(wailsApp, window, &quitting, logs)
+	})
+
+	if err := wailsApp.Run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func newMainWindow(wailsApp *application.App, settings config.Settings) *application.WebviewWindow {
+	width, height := config.ResolveInitialWindowSize(settings)
+	return wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:           mainWindowName,
 		Title:          "ProjectHub",
-		Width:          windowWidth,
-		Height:         windowHeight,
+		Width:          width,
+		Height:         height,
 		MinWidth:       mainWindowMinWidth,
 		MinHeight:      mainWindowMinHeight,
-		AlwaysOnTop:    initialSettings.Window.AlwaysOnTop,
+		AlwaysOnTop:    settings.Window.AlwaysOnTop,
 		EnableFileDrop: true,
 		BackgroundColour: application.NewRGB(
 			15,
@@ -165,51 +217,64 @@ func run(version string) {
 		},
 		URL: "/",
 	})
+}
 
-	quit := func() {
-		quitting.Store(true)
-		wailsApp.Quit()
-	}
-	systemTray := tray.New(wailsApp, trayIcon, catalog.List, tray.Actions{
-		ShowWindow: showMainWindow,
-		OpenSettings: func() {
-			showMainWindow()
-			wailsApp.Event.Emit(desktop.EventOpenSettings)
-		},
-		OpenProject: func(id string) {
-			openFromTray(wailsApp, desktopService, catalog, showMainWindow, id)
-		},
-		Quit: quit,
-	})
-	configStore.OnProjectsChanged(systemTray.Refresh)
-	systemTray.Start(wailsApp.Context())
-
-	// Native drops are validated in Go; the frontend only receives the result.
-	drops := desktop.NewDropHandler(desktopService, func(result desktop.DropResult) {
+// installDropHandler validates native drops in Go; the frontend only receives
+// the result. Drops are ignored once ProjectHub quits: the application
+// context is cancelled before shutdown tasks run, so a drop that is still
+// validating stops before its catalog transaction, and one that already
+// writes gets a moment to finish.
+func installDropHandler(
+	wailsApp *application.App,
+	window *application.WebviewWindow,
+	service *desktop.Service,
+	quitting *atomic.Bool,
+) {
+	drops := desktop.NewDropHandler(service, func(result desktop.DropResult) {
 		wailsApp.Event.Emit(desktop.EventProjectsDropped, result)
 	})
-	mainWindow.OnWindowEvent(events.Common.WindowFilesDropped, func(event *application.WindowEvent) {
+	window.OnWindowEvent(events.Common.WindowFilesDropped, func(event *application.WindowEvent) {
+		if wailsApp.Context().Err() != nil {
+			return
+		}
 		files := event.Context().DroppedFiles()
 		go drops.Handle(wailsApp.Context(), files)
 	})
+	wailsApp.OnShutdown(func() {
+		quitting.Store(true)
+		if !drops.Shutdown(dropShutdownTimeout) {
+			log.Print("warning: quitting while a drop is still being processed")
+		}
+	})
+}
 
-	installCloseHook(wailsApp, mainWindow, configStore, &quitting)
-
-	if err := wailsApp.Run(); err != nil {
-		log.Fatal(err)
+// watchTrayHost shows a window hidden to the tray again when the tray host
+// disappears for longer than trayLossGrace (for example when the desktop's
+// AppIndicator extension is disabled), so ProjectHub never stays running
+// without any visible way to reach it.
+func watchTrayHost(wailsApp *application.App, window *application.WebviewWindow, quitting *atomic.Bool, logs logger) {
+	err := tray.WatchHost(wailsApp.Context(), trayLossGrace, func() {
+		if quitting.Load() || wailsApp.Context().Err() != nil || window.IsVisible() {
+			return
+		}
+		window.Show()
+		window.Focus()
+	})
+	if err != nil {
+		logs.Warn("cannot watch the tray host", err)
 	}
 }
 
 // loadInitialSettings creates the configuration on first launch and loads the
 // settings needed before the window exists. Existing files are never touched:
 // unreadable settings are reported and the window starts with defaults.
-func loadInitialSettings(store *config.Store) config.Settings {
+func loadInitialSettings(store *config.Store, logs logger) config.Settings {
 	if err := store.EnsureFiles(); err != nil {
-		log.Printf("warning: failed to create default configuration: %v", err)
+		logs.Warn("failed to create default configuration", err)
 	}
 	settings, err := store.LoadSettings()
 	if err != nil {
-		log.Printf("warning: failed to load settings (%v); using default window geometry", err)
+		logs.Warn("failed to load settings; using default window geometry", err)
 		return config.DefaultSettings()
 	}
 	return settings
@@ -237,24 +302,22 @@ func installCloseHook(
 	wailsApp *application.App,
 	window *application.WebviewWindow,
 	store *config.Store,
+	trayHost *tray.HostChecker,
 	quitting *atomic.Bool,
+	logs logger,
 ) {
 	window.RegisterHook(events.Common.WindowClosing, func(event *application.WindowEvent) {
 		if window.IsVisible() {
 			width, height := window.Size()
 			if err := store.SaveWindowSize(width, height); err != nil {
-				log.Printf("warning: failed to save window size: %v", err)
+				logs.Warn("failed to save window size", err)
 			}
 		}
-		if quitting.Load() || wailsApp.Context().Err() != nil {
-			return
-		}
-		behavior := config.DefaultSettings().CloseBehavior
-		if settings, err := store.LoadSettings(); err == nil {
-			behavior = settings.CloseBehavior
-		}
-		// Only "tray" needs the D-Bus probe (at most 500 ms); "quit" closes at once.
-		if behavior == config.CloseBehaviorTray && tray.HideOnClose(behavior, tray.HostAvailable(wailsApp.Context())) {
+		ctx := wailsApp.Context()
+		hide := hideOnClose(quitting.Load() || ctx.Err() != nil, store.LoadSettings, func() bool {
+			return trayHost.Available(ctx)
+		})
+		if hide {
 			event.Cancel()
 			window.Hide()
 		}

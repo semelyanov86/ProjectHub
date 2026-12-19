@@ -1,6 +1,7 @@
 package project
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -26,6 +27,18 @@ func (s *memoryStorage) LoadProjects() ([]Project, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return cloneProjects(s.projects), nil
+}
+
+func (s *memoryStorage) LookupProjects(ids []string) ([]Project, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	found := []Project{}
+	for _, id := range ids {
+		if i := indexByID(s.projects, id); i >= 0 {
+			found = append(found, cloneProjects(s.projects[i:i+1])...)
+		}
+	}
+	return found, nil
 }
 
 func (s *memoryStorage) UpdateProjects(mutate func([]Project) ([]Project, error)) ([]Project, error) {
@@ -64,6 +77,10 @@ func (s *memoryStorage) writeCount() int {
 type failingStorage struct{ err error }
 
 func (s failingStorage) LoadProjects() ([]Project, error) { return nil, s.err }
+func (s failingStorage) LookupProjects([]string) ([]Project, error) {
+	return nil, s.err
+}
+
 func (s failingStorage) UpdateProjects(_ func([]Project) ([]Project, error)) ([]Project, error) {
 	return nil, s.err
 }
@@ -395,7 +412,7 @@ func TestCatalogAddDirectories(t *testing.T) {
 	catalog, store, fixed := testCatalog(existing)
 	first, second := t.TempDir(), t.TempDir()
 	missing, file := filepath.Join(t.TempDir(), "missing"), regularFile(t)
-	report, err := catalog.AddDirectories([]string{first, missing, file, existing.Path, second, first + "/"})
+	report, err := catalog.AddDirectories(t.Context(), []string{first, missing, file, existing.Path, second, first + "/"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +440,7 @@ func TestCatalogAddDirectories(t *testing.T) {
 func TestCatalogAddDirectoriesNoChanges(t *testing.T) {
 	for _, paths := range [][]string{nil, {"relative", filepath.Join(t.TempDir(), "missing"), regularFile(t)}} {
 		catalog, store, _ := testCatalog()
-		report, err := catalog.AddDirectories(paths)
+		report, err := catalog.AddDirectories(t.Context(), paths)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -446,7 +463,7 @@ func TestCatalogAddDirectoriesOverflow(t *testing.T) {
 	for i := range paths {
 		paths[i] = dir
 	}
-	report, err := catalog.AddDirectories(paths)
+	report, err := catalog.AddDirectories(t.Context(), paths)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -561,13 +578,14 @@ func TestCatalogStorageErrors(t *testing.T) {
 	}{
 		{name: "List", run: func() error { _, err := catalog.List(); return err }},
 		{name: "Get", run: func() error { _, err := catalog.Get("id"); return err }},
+		{name: "Lookup", run: func() error { _, err := catalog.Lookup([]string{"id"}); return err }},
 		{name: "FindByPath", run: func() error { _, _, err := catalog.FindByPath(dir); return err }},
 		{name: "Add", run: func() error { _, err := catalog.Add(Input{Name: testProjectName, Path: dir}); return err }},
 		{name: "Update", run: func() error { _, err := catalog.Update("id", Input{Name: testProjectName, Path: dir}); return err }},
 		{name: "Remove", run: func() error { return catalog.Remove("id") }},
 		{name: "SetFavorite", run: func() error { _, err := catalog.SetFavorite("id", true); return err }},
 		{name: "RecordOpened", run: func() error { _, err := catalog.RecordOpened("id", dir, testEditorZed); return err }},
-		{name: "AddDirectories", run: func() error { _, err := catalog.AddDirectories([]string{dir}); return err }},
+		{name: "AddDirectories", run: func() error { _, err := catalog.AddDirectories(t.Context(), []string{dir}); return err }},
 		{name: "MergeImported", run: func() error { _, err := catalog.MergeImported([]Project{validProject()}); return err }},
 	}
 	for _, tc := range tests {
@@ -611,7 +629,7 @@ func TestCatalogAddDirectoriesSkipsOnlyUnusableNames(t *testing.T) {
 		}
 	}
 	catalog, store, _ := testCatalog()
-	report, err := catalog.AddDirectories([]string{good, newline, long})
+	report, err := catalog.AddDirectories(t.Context(), []string{good, newline, long})
 	if err != nil {
 		t.Fatalf("AddDirectories() error: %v", err)
 	}
@@ -652,5 +670,84 @@ func TestCatalogInputLimitsApplyOnlyToChangedText(t *testing.T) {
 	}
 	if _, err := catalog.Add(Input{Name: "multi\nline", Path: t.TempDir()}); !errors.Is(err, ErrInvalidProject) {
 		t.Fatalf("Add() with a multi-line name error = %v, want ErrInvalidProject", err)
+	}
+}
+
+// TestCatalogAddDirectoriesCancelled covers D07 in the catalog: a cancelled
+// drop adds nothing, before or during validation.
+func TestCatalogAddDirectoriesCancelled(t *testing.T) {
+	paths := []string{t.TempDir(), t.TempDir()}
+	t.Run("before", func(t *testing.T) {
+		catalog, store, _ := testCatalog()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := catalog.AddDirectories(ctx, paths); !errors.Is(err, context.Canceled) {
+			t.Fatalf("AddDirectories() error = %v, want context.Canceled", err)
+		}
+		assertWrites(t, store, 0)
+	})
+	t.Run("during validation", func(t *testing.T) {
+		store := &memoryStorage{}
+		ctx, cancel := context.WithCancel(t.Context())
+		catalog := NewCatalog(store, func(path string) (string, error) {
+			cancel()
+			return validateDir(path)
+		})
+		if _, err := catalog.AddDirectories(ctx, paths); !errors.Is(err, context.Canceled) {
+			t.Fatalf("AddDirectories() error = %v, want context.Canceled", err)
+		}
+		assertWrites(t, store, 0)
+	})
+}
+
+func manyProjects(n int) []Project {
+	projects := make([]Project, n)
+	now := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	for i := range projects {
+		projects[i] = Project{
+			ID: fmt.Sprintf("p%05d", i), Name: "P", Path: fmt.Sprintf("/projects/p%05d", i), CreatedAt: now, UpdatedAt: now,
+		}
+	}
+	return projects
+}
+
+// TestCatalogLimit covers D04 in the catalog: it never grows beyond
+// MaxProjects, so every catalog can be exported and imported again.
+func TestCatalogLimit(t *testing.T) {
+	catalog, store, _ := testCatalog(manyProjects(MaxProjects)...)
+	if _, err := catalog.Add(Input{Name: "one more", Path: t.TempDir()}); !errors.Is(err, ErrCatalogFull) {
+		t.Fatalf("Add() error = %v, want ErrCatalogFull", err)
+	}
+	report, err := catalog.AddDirectories(t.Context(), []string{t.TempDir(), t.TempDir()})
+	if err != nil || len(report.Added) != 0 || len(report.Skipped) != 2 {
+		t.Fatalf("AddDirectories() = %+v, %v; want both skipped", report, err)
+	}
+	if !strings.Contains(report.Skipped[0].Reason, "at most") {
+		t.Fatalf("skip reason = %q", report.Skipped[0].Reason)
+	}
+	assertWrites(t, store, 0)
+
+	catalog, store, _ = testCatalog(manyProjects(MaxProjects - 1)...)
+	extra := manyProjects(2)
+	extra[0].ID, extra[0].Path = "x1", "/elsewhere/x1"
+	extra[1].ID, extra[1].Path = "x2", "/elsewhere/x2"
+	report, err = catalog.MergeImported(extra)
+	if err != nil || len(report.Added) != 1 || len(report.Skipped) != 1 {
+		t.Fatalf("MergeImported() = %+v, %v; want one added and one skipped", report, err)
+	}
+	if all, _ := store.LoadProjects(); len(all) != MaxProjects {
+		t.Fatalf("catalog has %d projects, want %d", len(all), MaxProjects)
+	}
+}
+
+func TestCatalogLookup(t *testing.T) {
+	a, b := manyProjects(2)[0], manyProjects(2)[1]
+	catalog, _, _ := testCatalog(a, b)
+	got, err := catalog.Lookup([]string{b.ID, "missing", a.ID})
+	if err != nil || len(got) != 2 || got[0].ID != b.ID || got[1].ID != a.ID {
+		t.Fatalf("Lookup() = %+v, %v", got, err)
+	}
+	if got, err := catalog.Lookup(nil); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("Lookup(nil) = %#v, %v; want an empty slice", got, err)
 	}
 }

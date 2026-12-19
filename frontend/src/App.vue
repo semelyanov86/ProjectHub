@@ -297,6 +297,7 @@ onBeforeUnmount(() => {
       :open="importPreview !== null"
       :preview="importPreview"
       @imported="onImported"
+      @preview-changed="importPreview = $event"
       @close="importPreview = null"
     />
     <ConfirmDialog

@@ -14,7 +14,10 @@ import (
 	"time"
 )
 
-const homeEntry = "HOME=/home/dev"
+const (
+	homeEntry   = "HOME=/home/dev"
+	testPathEnv = "PATH=/usr/bin:/bin"
+)
 
 func TestSanitizeEnvStripsRuntimeVariables(t *testing.T) {
 	env := []string{
@@ -173,7 +176,7 @@ func processGone(pid int) bool {
 	return len(fields) > 2 && fields[2] == "Z"
 }
 
-func waitGone(t *testing.T, pidFile string) {
+func readPID(t *testing.T, pidFile string) int {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Clean(pidFile))
 	if err != nil {
@@ -183,6 +186,12 @@ func waitGone(t *testing.T, pidFile string) {
 	if err != nil {
 		t.Fatalf("parse pid %q: %v", raw, err)
 	}
+	return pid
+}
+
+func waitGone(t *testing.T, pidFile string) {
+	t.Helper()
+	pid := readPID(t, pidFile)
 	deadline := time.Now().Add(3 * time.Second)
 	for !processGone(pid) {
 		if time.Now().After(deadline) {
@@ -206,7 +215,7 @@ func TestOSRunnerRunKillsDescendantsOnTimeout(t *testing.T) {
 	_, err = NewOSRunner().Run(ctx, Command{
 		Path: sh,
 		Args: []string{"-c", `sleep 30 & echo $! > "$1"; wait`, "sh", pidFile},
-		Env:  []string{"PATH=/usr/bin:/bin"},
+		Env:  []string{testPathEnv},
 	})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Run() error = %v, want context.DeadlineExceeded", err)
@@ -226,7 +235,7 @@ func TestOSRunnerRunKillsDescendantsHoldingOutput(t *testing.T) {
 	res, err := runner.Run(t.Context(), Command{
 		Path: sh,
 		Args: []string{"-c", `sleep 30 & echo $! > "$1"; echo done`, "sh", pidFile},
-		Env:  []string{"PATH=/usr/bin:/bin"},
+		Env:  []string{testPathEnv},
 	})
 	if err != nil {
 		t.Fatalf("Run() error = %v, want success for a zero exit", err)
@@ -235,4 +244,80 @@ func TestOSRunnerRunKillsDescendantsHoldingOutput(t *testing.T) {
 		t.Fatalf("stdout = %q, want done", res.Stdout)
 	}
 	waitGone(t, pidFile)
+}
+
+// TestOSRunnerRunKillsDescendantsAfterFailedExit covers a parent that fails
+// with a non-zero code while a descendant still holds its output: Go reports
+// the exit error instead of exec.ErrWaitDelay, and the descendant must still
+// be stopped while the original exit code is preserved.
+func TestOSRunnerRunKillsDescendantsAfterFailedExit(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	runner := &OSRunner{WaitDelay: 100 * time.Millisecond}
+
+	res, err := runner.Run(t.Context(), Command{
+		Path: sh,
+		Args: []string{"-c", `sleep 30 & echo $! > "$1"; exit 7`, "sh", pidFile},
+		Env:  []string{testPathEnv},
+	})
+	if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+		t.Fatalf("Run() error = %v, want exit error", err)
+	}
+	if res.ExitCode != 7 {
+		t.Fatalf("ExitCode = %d, want 7", res.ExitCode)
+	}
+	waitGone(t, pidFile)
+}
+
+// TestOSRunnerRunKillsDetachedOutputDescendantsAfterFailedExit covers a
+// descendant that does not hold the output pipes: a failed bounded command
+// still leaves nothing running in its process group.
+func TestOSRunnerRunKillsDetachedOutputDescendantsAfterFailedExit(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+
+	_, err = NewOSRunner().Run(t.Context(), Command{
+		Path: sh,
+		Args: []string{"-c", `sleep 30 >/dev/null 2>&1 & echo $! > "$1"; exit 3`, "sh", pidFile},
+		Env:  []string{testPathEnv},
+	})
+	if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+		t.Fatalf("Run() error = %v, want exit error", err)
+	}
+	waitGone(t, pidFile)
+}
+
+// TestOSRunnerRunKeepsDescendantsAfterSuccess documents the other half of the
+// policy: a successful command (such as gio open) may leave the application it
+// launched running, so its group is not killed.
+func TestOSRunnerRunKeepsDescendantsAfterSuccess(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+
+	_, err = NewOSRunner().Run(t.Context(), Command{
+		Path: sh,
+		Args: []string{"-c", `sleep 30 >/dev/null 2>&1 & echo $! > "$1"`, "sh", pidFile},
+		Env:  []string{testPathEnv},
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	pid := readPID(t, pidFile)
+	t.Cleanup(func() {
+		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			t.Errorf("stop test descendant: %v", err)
+		}
+	})
+	if processGone(pid) {
+		t.Fatalf("descendant %d of a successful run was stopped", pid)
+	}
 }

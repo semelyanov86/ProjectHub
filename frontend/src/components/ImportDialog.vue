@@ -7,13 +7,19 @@ import { backend, ImportMode } from '@/services/backend';
 import type { ImportPreview, ImportReport } from '@/services/backend';
 
 const props = defineProps<{ open: boolean; preview: ImportPreview | null }>();
-const emit = defineEmits<{ close: []; imported: [report: ImportReport] }>();
+const emit = defineEmits<{
+  close: [];
+  imported: [report: ImportReport];
+  /** The confirmed replace was not applied; the new preview needs a new confirmation. */
+  previewChanged: [preview: ImportPreview];
+}>();
 const formId = useId();
 const mode = ref(ImportMode.ImportMerge);
 const confirmed = ref(false);
 const busy = ref(false);
 const error = ref<string | null>(null);
 const report = ref<ImportReport | null>(null);
+const changed = ref(false);
 const skipped = computed(() => props.preview?.skipped ?? []);
 const resultSkipped = computed(() => report.value?.skipped ?? []);
 const canApply = computed(
@@ -33,6 +39,7 @@ watch(
     busy.value = false;
     error.value = null;
     report.value = null;
+    changed.value = false;
   },
   { immediate: true },
 );
@@ -50,6 +57,13 @@ async function apply() {
       mode: mode.value,
       replaceConfirmed: mode.value === ImportMode.ImportReplace && confirmed.value,
     });
+    if (result.stale && result.preview) {
+      // Nothing was replaced: show what would be replaced now and ask again.
+      confirmed.value = false;
+      changed.value = true;
+      emit('previewChanged', result.preview);
+      return;
+    }
     report.value = result;
     emit('imported', result);
   } catch (err) {
@@ -170,6 +184,14 @@ async function close() {
           <span>I understand that all {{ preview.current }} current projects will be replaced</span>
         </label>
       </div>
+      <p
+        v-if="changed"
+        role="alert"
+        class="rounded-lg bg-[var(--warning-soft)] p-2 text-xs text-[var(--warning)]"
+      >
+        Nothing was replaced: the project list or the imported folders changed. Review the numbers
+        above and confirm again.
+      </p>
       <p
         v-if="mode === ImportMode.ImportMerge && preview.new === 0"
         class="text-[11px] text-[var(--text-muted)]"

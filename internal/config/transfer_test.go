@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -24,7 +26,7 @@ func TestReplaceProjectsWithBackup(t *testing.T) {
 	base := store.ProjectsPath() + ".bak-20261115T130405Z"
 	for _, suffix := range []string{"", "-1", "-2"} {
 		before := readTestFile(t, store.ProjectsPath())
-		backup, err := store.ReplaceProjectsWithBackup(projects)
+		backup, err := store.ReplaceProjectsWithBackup(projects, currentRevision(t, store))
 		if err != nil || backup != base+suffix {
 			t.Fatalf("ReplaceProjectsWithBackup() = %q, %v; want %q", backup, err, base+suffix)
 		}
@@ -46,7 +48,7 @@ func TestReplaceProjectsWithBackup(t *testing.T) {
 
 func TestReplaceProjectsWithoutExistingCatalog(t *testing.T) {
 	store := newTestStore(t)
-	backup, err := store.ReplaceProjectsWithBackup(nil)
+	backup, err := store.ReplaceProjectsWithBackup(nil, currentRevision(t, store))
 	if err != nil || backup != "" {
 		t.Fatalf("ReplaceProjectsWithBackup() = %q, %v", backup, err)
 	}
@@ -68,7 +70,8 @@ func TestReplaceProjectsRefusesUnreadableCatalog(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newTestStore(t)
 			writeTestFile(t, store.ProjectsPath(), []byte(tc.content))
-			backup, err := store.ReplaceProjectsWithBackup([]project.Project{testProject("new")})
+			// An unreadable catalog has no revision; the refusal must not depend on it.
+			backup, err := store.ReplaceProjectsWithBackup([]project.Project{testProject("new")}, sha256Hex([]byte(tc.content)))
 			if !errors.Is(err, tc.wantErr) || backup != "" {
 				t.Fatalf("ReplaceProjectsWithBackup() = %q, %v", backup, err)
 			}
@@ -83,7 +86,7 @@ func TestReplaceProjectsValidatesBeforeBackup(t *testing.T) {
 	original := []byte(`{"schemaVersion":2,"projects":[]}`)
 	writeTestFile(t, store.ProjectsPath(), original)
 	p := testProject("duplicate")
-	_, err := store.ReplaceProjectsWithBackup([]project.Project{p, p})
+	_, err := store.ReplaceProjectsWithBackup([]project.Project{p, p}, currentRevision(t, store))
 	if !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("ReplaceProjectsWithBackup() error = %v", err)
 	}
@@ -208,6 +211,20 @@ func TestReadProjectsDocument(t *testing.T) {
 	}
 }
 
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func currentRevision(t *testing.T, store *Store) string {
+	t.Helper()
+	_, revision, err := store.LoadProjectsWithRevision()
+	if err != nil {
+		t.Fatalf("LoadProjectsWithRevision(): %v", err)
+	}
+	return revision
+}
+
 func assertNoBackups(t *testing.T, store *Store) {
 	t.Helper()
 	entries, err := os.ReadDir(store.Dir())
@@ -235,7 +252,7 @@ func TestReplaceProjectsBackupFailurePreservesCatalog(t *testing.T) {
 			t.Errorf("restore directory permissions: %v", err)
 		}
 	})
-	backup, err := store.ReplaceProjectsWithBackup([]project.Project{testProject("replacement")})
+	backup, err := store.ReplaceProjectsWithBackup([]project.Project{testProject("replacement")}, currentRevision(t, store))
 	if err == nil || backup != "" {
 		t.Fatalf("ReplaceProjectsWithBackup() = %q, %v; want backup failure", backup, err)
 	}

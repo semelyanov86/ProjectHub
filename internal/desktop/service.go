@@ -25,6 +25,9 @@ var (
 	ErrImportExpired = errors.New("import preview expired — choose the file again")
 	// ErrConfirmationRequired indicates replacement was requested without confirmation.
 	ErrConfirmationRequired = errors.New("replacing all projects requires explicit confirmation")
+	// ErrDirectoryUnresponsive indicates a project directory did not answer
+	// an existence check in time (for example on a stale network mount).
+	ErrDirectoryUnresponsive = errors.New("project directory did not respond")
 )
 
 // SettingsSource loads the current user settings.
@@ -33,11 +36,14 @@ type SettingsSource interface {
 }
 
 // TransferStore reads import documents, writes exports, and replaces the
-// catalog with a backup of the previous one.
+// catalog with a backup of the previous one. ReplaceProjectsWithBackup
+// replaces only a catalog that still has the revision returned by
+// LoadProjectsWithRevision, and fails with config.ErrProjectsChanged otherwise.
 type TransferStore interface {
 	ReadProjectsDocument(path string) ([]project.Project, error)
+	LoadProjectsWithRevision() ([]project.Project, string, error)
 	ExportProjects(dest string) (int, error)
-	ReplaceProjectsWithBackup(projects []project.Project) (string, error)
+	ReplaceProjectsWithBackup(projects []project.Project, expectedRevision string) (string, error)
 }
 
 // Deps are the collaborators of Service.
@@ -58,18 +64,24 @@ type Deps struct {
 type Service struct {
 	deps Deps
 	now  func() time.Time
+	dirs *directoryChecker
+	// previewLifetime bounds how long a prepared import can be applied.
+	previewLifetime time.Duration
 
-	mu        sync.Mutex
-	launching map[string]struct{}
-	pending   *pendingImport
+	mu           sync.Mutex
+	launching    map[string]struct{}
+	pending      *pendingImport
+	pendingTimer *time.Timer
 }
 
 // NewService creates the desktop Service.
 func NewService(deps Deps) *Service {
 	return &Service{
-		deps:      deps,
-		now:       time.Now,
-		launching: make(map[string]struct{}),
+		deps:            deps,
+		now:             time.Now,
+		dirs:            newDirectoryChecker(directoryState, maxActiveDirectoryChecks),
+		previewLifetime: importPreviewLifetime,
+		launching:       make(map[string]struct{}),
 	}
 }
 

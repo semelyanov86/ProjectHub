@@ -523,3 +523,73 @@ func TestNew(t *testing.T) {
 		t.Fatalf("unexpected defaults: %+v", l)
 	}
 }
+
+// TestOpenCancelledBeforeStart covers D06: a request that is already
+// cancelled starts nothing for any target.
+func TestOpenCancelledBeforeStart(t *testing.T) {
+	dir := projectDirectory(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	prefs := Preferences{CustomTerminal: TerminalCommand{Executable: kittyName, Args: []string{"--directory", "{path}"}}}
+	for _, target := range []Target{TargetSublime, TargetZed, TargetGhostty, TargetTerminal, TargetFileManager} {
+		t.Run(string(target), func(t *testing.T) {
+			runner := &fakeRunner{}
+			err := New(runner, allToolsResolver()).Open(ctx, target, dir, prefs)
+			if !errors.Is(err, ErrLaunchCancelled) || !errors.Is(err, context.Canceled) {
+				t.Fatalf("Open() error = %v, want ErrLaunchCancelled", err)
+			}
+			assertCalls(t, runner)
+		})
+	}
+}
+
+// TestOpenFileManagerCancelledDuringGio reproduces the audit scenario: the
+// request is cancelled while gio runs, so xdg-open must not be started.
+func TestOpenFileManagerCancelledDuringGio(t *testing.T) {
+	dir := projectDirectory(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	runner := &fakeRunner{runErr: context.Canceled}
+	runner.onRun = func(context.Context) { cancel() }
+	err := New(runner, allToolsResolver()).Open(ctx, TargetFileManager, dir, Preferences{})
+	if !errors.Is(err, ErrLaunchCancelled) {
+		t.Fatalf("Open() error = %v, want ErrLaunchCancelled", err)
+	}
+	if len(runner.calls) != 1 || runner.calls[0].method != runMethod {
+		t.Fatalf("calls = %#v, want only gio", runner.calls)
+	}
+}
+
+// TestOpenFileManagerGioTimeoutFallsBack keeps the fallback for gio's own
+// timeout, which is not a cancellation of the request.
+func TestOpenFileManagerGioTimeoutFallsBack(t *testing.T) {
+	dir := projectDirectory(t)
+	runner := &fakeRunner{runErr: context.DeadlineExceeded}
+	l := New(runner, allToolsResolver())
+	l.fileManagerTimeout = time.Nanosecond
+	runner.onRun = func(child context.Context) { <-child.Done() }
+	if err := l.Open(t.Context(), TargetFileManager, dir, Preferences{}); err != nil {
+		t.Fatalf("Open() error = %v, want the xdg-open fallback", err)
+	}
+	if len(runner.calls) != 2 || runner.calls[1].method != startMethod {
+		t.Fatalf("calls = %#v, want gio then xdg-open", runner.calls)
+	}
+}
+
+// TestOpenCancelledWhileResolving covers a request cancelled while the
+// executable is being looked up: nothing is started afterwards.
+func TestOpenCancelledWhileResolving(t *testing.T) {
+	dir := projectDirectory(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	resolver := allToolsResolver()
+	lookPath := resolver.LookPath
+	resolver.LookPath = func(name string) (string, error) {
+		cancel()
+		return lookPath(name)
+	}
+	runner := &fakeRunner{}
+	err := New(runner, resolver).Open(ctx, TargetZed, dir, Preferences{})
+	if !errors.Is(err, ErrLaunchCancelled) || len(runner.calls) != 0 {
+		t.Fatalf("Open() = %v with calls %+v; want cancellation and no start", err, runner.calls)
+	}
+}

@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "waivers": [
+    {
+      "rule": "INIT_SIDE_EFFECT",
+      "path": "internal/desktop/events.go",
+      "reason": "Wails 3 generates typed event bindings only for events registered statically with application.RegisterEvent in init(); the function performs no I/O and AGENTS.md requires keeping this registration."
+    },
+    {
+      "rule": "INIT_SIDE_EFFECT",
+      "path": "internal/desktop/dialogs.go",
+      "reason": "Static application.RegisterEvent registration of the projects:dropped event for Wails binding generation; no I/O, network or environment access."
+    }
+  ]
+}

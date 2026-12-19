@@ -21,7 +21,13 @@ var (
 	ErrDuplicateProject = errors.New("directory is already registered")
 	// ErrProjectChanged indicates a project was removed or moved concurrently.
 	ErrProjectChanged = errors.New("project changed while the operation was running")
+	// ErrCatalogFull indicates the catalog already holds MaxProjects projects.
+	ErrCatalogFull = fmt.Errorf("ProjectHub can manage at most %d projects", MaxProjects)
 )
+
+// MaxProjects caps the number of registered projects. It equals the import
+// limit, so every catalog can be exported and imported again as one document.
+const MaxProjects = 10000
 
 // Project represents a local software project registered in ProjectHub.
 type Project struct {
