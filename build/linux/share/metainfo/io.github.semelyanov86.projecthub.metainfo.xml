@@ -43,6 +43,18 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.0.1" date="2026-12-19">
+      <description>
+        <p>Fixes for data safety, cancellation and responsiveness:</p>
+        <ul>
+          <li>Replacing the project list on import applies only the confirmed preview</li>
+          <li>Invalid configuration files are never overwritten</li>
+          <li>Cancelled operations no longer start applications or change the list</li>
+          <li>Tray and folder checks no longer hang on unresponsive services or mounts</li>
+          <li>Large project lists refresh much faster</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-11-15">
       <description>
         <p>First public release.</p>
