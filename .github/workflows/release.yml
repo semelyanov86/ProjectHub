@@ -17,6 +17,7 @@ env:
   TASK_VERSION: v3.54.0
   WAILS_VERSION: v3.1.0
   GOLANGCI_LINT_VERSION: v2.15.0
+  GOVULNCHECK_VERSION: v1.9.0
 
 jobs:
   build:
@@ -69,6 +70,17 @@ jobs:
 
       - name: Build the production application and the Debian package (verified)
         run: task deb
+
+      - name: Vulnerability scans of the release (binary, sources, production npm dependencies)
+        run: |
+          go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          dpkg-deb -x dist/projecthub_*.deb "$RUNNER_TEMP/package"
+          go version -m "$RUNNER_TEMP/package/usr/bin/projecthub" | head -n 3
+          status=0
+          "$(go env GOPATH)/bin/govulncheck" -mode binary "$RUNNER_TEMP/package/usr/bin/projecthub" || status=1
+          "$(go env GOPATH)/bin/govulncheck" -tags production . ./internal/... || status=1
+          npm --prefix frontend audit --omit=dev || status=1
+          exit "$status"
 
       - name: Show package metadata
         run: |
