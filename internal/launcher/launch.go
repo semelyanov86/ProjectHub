@@ -109,18 +109,24 @@ func (l *Launcher) fileManagerStatus(prefs Preferences) ToolStatus {
 }
 
 // Open opens dir with the selected application after validating the directory.
+// ctx bounds the whole request: once it is done no further application is
+// started (not even a fallback) and the error wraps ErrLaunchCancelled and
+// ctx.Err(). Applications that were already started keep running.
 func (l *Launcher) Open(ctx context.Context, target Target, dir string, prefs Preferences) error {
+	if err := cancelled(ctx); err != nil {
+		return err
+	}
 	dir, err := ValidateProjectDir(dir)
 	if err != nil {
 		return err
 	}
 	switch target {
 	case TargetSublime, TargetZed:
-		return l.openEditor(target, dir, prefs)
+		return l.openEditor(ctx, target, dir, prefs)
 	case TargetGhostty:
 		return l.openGhostty(ctx, dir, prefs.Paths.Ghostty)
 	case TargetTerminal:
-		return l.openTerminal(dir, prefs.CustomTerminal)
+		return l.openTerminal(ctx, dir, prefs.CustomTerminal)
 	case TargetFileManager:
 		return l.openFileManager(ctx, dir, prefs)
 	default:
@@ -128,21 +134,29 @@ func (l *Launcher) Open(ctx context.Context, target Target, dir string, prefs Pr
 	}
 }
 
-func (l *Launcher) openEditor(target Target, dir string, prefs Preferences) error {
+// cancelled returns a launch cancellation error once ctx is done.
+func cancelled(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", ErrLaunchCancelled, err)
+	}
+	return nil
+}
+
+func (l *Launcher) openEditor(ctx context.Context, target Target, dir string, prefs Preferences) error {
 	ed, _ := editor.FindByID(string(target))
 	override := prefs.Paths.Sublime
 	if target == TargetZed {
 		override = prefs.Paths.Zed
 	}
-	return l.startResolved(ed.Name, override, ed.Candidates, []string{dir}, dir)
+	return l.startResolved(ctx, ed.Name, override, ed.Candidates, []string{dir}, dir)
 }
 
-func (l *Launcher) startResolved(name, override string, candidates, args []string, dir string) error {
+func (l *Launcher) startResolved(ctx context.Context, name, override string, candidates, args []string, dir string) error {
 	exe, err := l.resolve(name, override, candidates)
 	if err != nil {
 		return err
 	}
-	return l.start(name, process.Command{Path: exe, Args: args, Dir: dir})
+	return l.start(ctx, name, process.Command{Path: exe, Args: args, Dir: dir})
 }
 
 func (l *Launcher) resolve(name, override string, candidates []string) (string, error) {
@@ -153,7 +167,11 @@ func (l *Launcher) resolve(name, override string, candidates []string) (string, 
 	return exe, nil
 }
 
-func (l *Launcher) start(name string, cmd process.Command) error {
+// start launches a detached application unless ctx is already done.
+func (l *Launcher) start(ctx context.Context, name string, cmd process.Command) error {
+	if err := cancelled(ctx); err != nil {
+		return err
+	}
 	if err := l.runner.Start(cmd); err != nil {
 		return fmt.Errorf("%w: %s: %w", ErrLaunchFailed, name, err)
 	}
@@ -165,6 +183,9 @@ func (l *Launcher) openGhostty(ctx context.Context, dir, override string) error 
 	if err != nil {
 		return err
 	}
+	if err := cancelled(ctx); err != nil {
+		return err
+	}
 	child, cancel := context.WithTimeout(ctx, l.ghosttyTimeout)
 	defer cancel()
 	result, primaryErr := l.runner.Run(child, process.Command{
@@ -173,8 +194,10 @@ func (l *Launcher) openGhostty(ctx context.Context, dir, override string) error 
 	if primaryErr == nil {
 		return nil
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return fmt.Errorf("%w: Ghostty: %w", ErrLaunchFailed, ctxErr)
+	// Only the attempt's own timeout leads to the fallback; a cancelled
+	// request starts nothing more.
+	if err := cancelled(ctx); err != nil {
+		return err
 	}
 	fallbackErr := l.runner.Start(process.Command{
 		Path: exe, Args: []string{"--gtk-single-instance=false", "--working-directory=" + dir}, Dir: dir,
@@ -186,7 +209,7 @@ func (l *Launcher) openGhostty(ctx context.Context, dir, override string) error 
 	return nil
 }
 
-func (l *Launcher) openTerminal(dir string, cmd TerminalCommand) error {
+func (l *Launcher) openTerminal(ctx context.Context, dir string, cmd TerminalCommand) error {
 	if strings.TrimSpace(cmd.Executable) == "" {
 		return fmt.Errorf("%w: no custom terminal configured", ErrToolNotFound)
 	}
@@ -199,7 +222,7 @@ func (l *Launcher) openTerminal(dir string, cmd TerminalCommand) error {
 			return fmt.Errorf("%w: terminal argument contains NUL byte", ErrInvalidExecutable)
 		}
 	}
-	return l.start("Custom terminal", process.Command{Path: exe, Args: ExpandArgs(cmd.Args, dir), Dir: dir})
+	return l.start(ctx, "Custom terminal", process.Command{Path: exe, Args: ExpandArgs(cmd.Args, dir), Dir: dir})
 }
 
 func (l *Launcher) openFileManager(ctx context.Context, dir string, prefs Preferences) error {
@@ -207,7 +230,7 @@ func (l *Launcher) openFileManager(ctx context.Context, dir string, prefs Prefer
 		if strings.TrimSpace(prefs.Paths.FileManager) == "" {
 			return fmt.Errorf("%w: no file manager configured", ErrToolNotFound)
 		}
-		return l.startResolved("File Manager", prefs.Paths.FileManager, nil, []string{dir}, dir)
+		return l.startResolved(ctx, "File Manager", prefs.Paths.FileManager, nil, []string{dir}, dir)
 	}
 	return l.openDefaultFileManager(ctx, dir)
 }
@@ -222,6 +245,10 @@ func (l *Launcher) openDefaultFileManager(ctx context.Context, dir string) error
 			return nil
 		}
 		gioErr = fmt.Errorf("%w%s", err, stderrSummary(result.Stderr))
+	}
+	// gio's own timeout falls back to xdg-open; a cancelled request does not.
+	if err := cancelled(ctx); err != nil {
+		return err
 	}
 	xdg, xdgErr := l.resolver.Resolve("", []string{"xdg-open"})
 	if xdgErr == nil {

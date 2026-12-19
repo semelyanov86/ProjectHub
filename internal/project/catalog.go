@@ -1,6 +1,7 @@
 package project
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -14,9 +15,11 @@ const MaxBatchDirectories = 1000
 
 // Storage persists the project catalog. UpdateProjects must apply mutate to a
 // copy of the current catalog and persist the result atomically, writing
-// nothing when mutate returns an error.
+// nothing when mutate returns an error. LookupProjects returns copies of the
+// projects with the given IDs in the order of ids, omitting unknown IDs.
 type Storage interface {
 	LoadProjects() ([]Project, error)
+	LookupProjects(ids []string) ([]Project, error)
 	UpdateProjects(mutate func([]Project) ([]Project, error)) ([]Project, error)
 }
 
@@ -70,14 +73,27 @@ func (c *Catalog) List() ([]Project, error) {
 
 // Get returns the project with the given id.
 func (c *Catalog) Get(id string) (Project, error) {
-	projects, err := c.List()
+	projects, err := c.Lookup([]string{id})
 	if err != nil {
 		return Project{}, err
 	}
-	if i := indexByID(projects, id); i >= 0 {
-		return projects[i], nil
+	if len(projects) == 0 {
+		return Project{}, fmt.Errorf("%w: %q", ErrProjectNotFound, id)
 	}
-	return Project{}, fmt.Errorf("%w: %q", ErrProjectNotFound, id)
+	return projects[0], nil
+}
+
+// Lookup returns the projects with the given IDs in the order of ids; unknown
+// IDs are omitted. Unlike List it copies only the requested records.
+func (c *Catalog) Lookup(ids []string) ([]Project, error) {
+	projects, err := c.store.LookupProjects(ids)
+	if err != nil {
+		return nil, fmt.Errorf("look up projects: %w", err)
+	}
+	if projects == nil {
+		return []Project{}, nil
+	}
+	return projects, nil
 }
 
 // FindByPath returns the project registered for path, if any.
@@ -124,6 +140,9 @@ func (c *Catalog) Add(in Input) (Project, error) {
 	_, err = c.store.UpdateProjects(func(projects []Project) ([]Project, error) {
 		if i := indexByPath(projects, path, ""); i >= 0 {
 			return nil, duplicateError(path, projects[i])
+		}
+		if len(projects) >= MaxProjects {
+			return nil, ErrCatalogFull
 		}
 		return append(projects, created), nil
 	})
@@ -252,14 +271,19 @@ func (c *Catalog) modify(id string, apply func(*Project) error) (Project, error)
 
 // AddDirectories registers several directories at once using their base
 // names. Invalid, missing, non-directory, and already registered paths are
-// reported as skipped; valid ones are committed in one transaction.
-func (c *Catalog) AddDirectories(paths []string) (BatchReport, error) {
+// reported as skipped; valid ones are committed in one transaction. When ctx
+// ends before the transaction starts, nothing is added and ctx.Err() is
+// returned; a transaction that has started always completes.
+func (c *Catalog) AddDirectories(ctx context.Context, paths []string) (BatchReport, error) {
 	report := BatchReport{Added: []Project{}, Skipped: []Skip{}}
 	candidates := make([]Project, 0, min(len(paths), MaxBatchDirectories))
 	for i, raw := range paths {
 		if i >= MaxBatchDirectories {
 			report.Skipped = append(report.Skipped, Skip{Path: raw, Reason: "too many directories in one drop"})
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return BatchReport{}, err
 		}
 		path, err := c.validateDir(raw)
 		if err != nil {
@@ -286,6 +310,9 @@ func (c *Catalog) AddDirectories(paths []string) (BatchReport, error) {
 		}
 		candidates = append(candidates, candidate)
 	}
+	if err := ctx.Err(); err != nil {
+		return BatchReport{}, err
+	}
 	return c.commitBatch(candidates, report)
 }
 
@@ -309,7 +336,8 @@ func (c *Catalog) MergeImported(projects []Project) (BatchReport, error) {
 }
 
 // commitBatch appends candidates that do not duplicate an existing or earlier
-// path, regenerating colliding IDs, in a single transaction.
+// path, regenerating colliding IDs, in a single transaction. Candidates that
+// would grow the catalog beyond MaxProjects are skipped.
 func (c *Catalog) commitBatch(candidates []Project, report BatchReport) (BatchReport, error) {
 	if len(candidates) == 0 {
 		return report, nil
@@ -327,6 +355,10 @@ func (c *Catalog) commitBatch(candidates []Project, report BatchReport) (BatchRe
 		for _, p := range candidates {
 			if name, exists := paths[PathKey(p.Path)]; exists {
 				skipped = append(skipped, Skip{Path: p.Path, Name: p.Name, Reason: fmt.Sprintf("already registered as %q", name)})
+				continue
+			}
+			if len(current)+len(added) >= MaxProjects {
+				skipped = append(skipped, Skip{Path: p.Path, Name: p.Name, Reason: ErrCatalogFull.Error()})
 				continue
 			}
 			if _, taken := ids[p.ID]; taken {

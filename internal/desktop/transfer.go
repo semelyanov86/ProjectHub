@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/semelyanov86/ProjectHub/internal/config"
 	"github.com/semelyanov86/ProjectHub/internal/project"
 )
 
@@ -59,6 +61,12 @@ type ImportReport struct {
 	Skipped []project.Skip `json:"skipped"`
 	// BackupPath is the copy of the previous catalog written before a replace.
 	BackupPath string `json:"backupPath"`
+	// Stale reports that a replace was not applied because the project list
+	// or the imported directories changed after the preview the user
+	// confirmed. Preview then describes the current situation and carries a
+	// new token; replacing needs a new confirmation.
+	Stale   bool           `json:"stale"`
+	Preview *ImportPreview `json:"preview,omitempty"`
 }
 
 // ExportResult describes a completed or cancelled export.
@@ -68,10 +76,14 @@ type ExportResult struct {
 	Count     int    `json:"count"`
 }
 
+// pendingImport is a prepared import. eligible and revision record exactly
+// what the preview showed, so a replace can verify that nothing changed.
 type pendingImport struct {
 	token    string
-	projects []project.Project
-	skipped  []project.Skip
+	fileName string
+	imported []project.Project
+	eligible []project.Project
+	revision string
 	expires  time.Time
 }
 
@@ -90,7 +102,13 @@ func (s *Service) PrepareImport(ctx context.Context) (ImportPreview, error) {
 	if err != nil {
 		return ImportPreview{}, fmt.Errorf("import %s: %w", baseName(path), err)
 	}
-	current, err := s.deps.Catalog.List()
+	return s.preview(ctx, baseName(path), imported)
+}
+
+// preview compares imported projects with the current catalog and the
+// directories on this computer, and stores the result as the pending import.
+func (s *Service) preview(ctx context.Context, fileName string, imported []project.Project) (ImportPreview, error) {
+	current, revision, err := s.deps.Transfer.LoadProjectsWithRevision()
 	if err != nil {
 		return ImportPreview{}, err
 	}
@@ -103,10 +121,10 @@ func (s *Service) PrepareImport(ctx context.Context) (ImportPreview, error) {
 	for _, p := range current {
 		registered[project.PathKey(p.Path)] = struct{}{}
 	}
-	eligible, skipped := splitByDirectory(imported)
+	eligible, skipped := s.splitByDirectory(ctx, imported)
 	preview := ImportPreview{
 		Token:    token,
-		FileName: baseName(path),
+		FileName: fileName,
 		Total:    len(imported),
 		Eligible: len(eligible),
 		Current:  len(current),
@@ -120,30 +138,34 @@ func (s *Service) PrepareImport(ctx context.Context) (ImportPreview, error) {
 		}
 	}
 
-	s.mu.Lock()
-	s.pending = &pendingImport{token: token, projects: eligible, skipped: skipped, expires: s.now().Add(importPreviewLifetime)}
-	s.mu.Unlock()
+	s.setPending(&pendingImport{
+		token: token, fileName: fileName, imported: imported, eligible: eligible,
+		revision: revision, expires: s.now().Add(s.previewLifetime),
+	})
 	return preview, nil
 }
 
 // ApplyImport merges or replaces the catalog with a prepared import. Merge is
 // the default; replace requires ReplaceConfirmed and writes a backup first.
-func (s *Service) ApplyImport(request ImportRequest) (ImportReport, error) {
+//
+// A replace is applied only to exactly what the user confirmed: when the
+// catalog changed after the preview, or a directory appeared, disappeared or
+// stopped responding, nothing is replaced and the report carries a new
+// preview (Stale) that needs a new confirmation.
+func (s *Service) ApplyImport(ctx context.Context, request ImportRequest) (ImportReport, error) {
 	pending, err := s.takePending(request)
 	if err != nil {
 		return ImportReport{}, err
 	}
 	// Directories may have disappeared since the preview.
-	eligible, vanished := splitByDirectory(pending.projects)
-	skipped := append(append([]project.Skip{}, pending.skipped...), vanished...)
+	eligible, vanished := s.splitByDirectory(ctx, pending.imported)
+	if err := ctx.Err(); err != nil {
+		s.restorePending(pending)
+		return ImportReport{}, err
+	}
 
 	if request.Mode == ImportReplace {
-		backup, err := s.deps.Transfer.ReplaceProjectsWithBackup(eligible)
-		if err != nil {
-			s.restorePending(pending)
-			return ImportReport{}, fmt.Errorf("replace projects: %w", err)
-		}
-		return ImportReport{Mode: ImportReplace, Added: len(eligible), Skipped: skipped, BackupPath: backup}, nil
+		return s.applyReplace(ctx, pending, eligible, vanished)
 	}
 
 	report, err := s.deps.Catalog.MergeImported(eligible)
@@ -151,7 +173,51 @@ func (s *Service) ApplyImport(request ImportRequest) (ImportReport, error) {
 		s.restorePending(pending)
 		return ImportReport{}, fmt.Errorf("merge projects: %w", err)
 	}
-	return ImportReport{Mode: ImportMerge, Added: len(report.Added), Skipped: append(skipped, report.Skipped...)}, nil
+	return ImportReport{Mode: ImportMerge, Added: len(report.Added), Skipped: append(vanished, report.Skipped...)}, nil
+}
+
+func (s *Service) applyReplace(
+	ctx context.Context,
+	pending *pendingImport,
+	eligible []project.Project,
+	skipped []project.Skip,
+) (ImportReport, error) {
+	if !samePaths(eligible, pending.eligible) {
+		return s.stalePreview(ctx, pending)
+	}
+	backup, err := s.deps.Transfer.ReplaceProjectsWithBackup(eligible, pending.revision)
+	if errors.Is(err, config.ErrProjectsChanged) {
+		return s.stalePreview(ctx, pending)
+	}
+	if err != nil {
+		s.restorePending(pending)
+		return ImportReport{}, fmt.Errorf("replace projects: %w", err)
+	}
+	return ImportReport{Mode: ImportReplace, Added: len(eligible), Skipped: skipped, BackupPath: backup}, nil
+}
+
+// stalePreview answers a replace whose confirmation no longer matches the
+// catalog or the directories: nothing was written, and a fresh preview of the
+// same file replaces the old token.
+func (s *Service) stalePreview(ctx context.Context, pending *pendingImport) (ImportReport, error) {
+	preview, err := s.preview(ctx, pending.fileName, pending.imported)
+	if err != nil {
+		return ImportReport{}, fmt.Errorf("the project list or the imported folders changed; review the import again: %w", err)
+	}
+	return ImportReport{Mode: ImportReplace, Skipped: []project.Skip{}, Stale: true, Preview: &preview}, nil
+}
+
+// samePaths reports whether a and b list the same directories in the same order.
+func samePaths(a, b []project.Project) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if project.PathKey(a[i].Path) != project.PathKey(b[i].Path) {
+			return false
+		}
+	}
+	return true
 }
 
 // DiscardImport forgets a prepared import that the user cancelled.
@@ -159,7 +225,7 @@ func (s *Service) DiscardImport(token string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.pending != nil && s.pending.token == token {
-		s.pending = nil
+		s.clearPendingLocked()
 	}
 }
 
@@ -176,19 +242,65 @@ func (s *Service) takePending(request ImportRequest) (*pendingImport, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.pending
-	if p == nil || p.token != request.Token || s.now().After(p.expires) {
+	if p == nil {
 		return nil, ErrImportExpired
 	}
-	s.pending = nil
+	if s.now().After(p.expires) {
+		// Release the expired preview right away instead of holding its
+		// projects until the next import.
+		s.clearPendingLocked()
+		return nil, ErrImportExpired
+	}
+	if p.token != request.Token {
+		return nil, ErrImportExpired
+	}
+	s.clearPendingLocked()
 	return p, nil
 }
 
-// restorePending keeps a failed import retryable until it expires.
+// restorePending keeps a failed import retryable until it expires. An expired
+// preview, or one superseded by a newer preview, is not restored.
 func (s *Service) restorePending(p *pendingImport) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.pending == nil {
-		s.pending = p
+	if s.pending == nil && !s.now().After(p.expires) {
+		s.setPendingLocked(p)
+	}
+}
+
+func (s *Service) setPending(p *pendingImport) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setPendingLocked(p)
+}
+
+// setPendingLocked stores p and schedules its removal when it expires, so an
+// abandoned preview does not keep the imported projects in memory. The timer
+// references only the token, never the preview itself.
+func (s *Service) setPendingLocked(p *pendingImport) {
+	s.clearPendingLocked()
+	s.pending = p
+	token := p.token
+	s.pendingTimer = time.AfterFunc(max(p.expires.Sub(s.now()), 0)+time.Millisecond, func() {
+		s.expirePending(token)
+	})
+}
+
+func (s *Service) clearPendingLocked() {
+	if s.pendingTimer != nil {
+		s.pendingTimer.Stop()
+		s.pendingTimer = nil
+	}
+	s.pending = nil
+}
+
+func (s *Service) expirePending(token string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Each preview has its own timer (replaced together with the preview), so
+	// a matching token means this preview's lifetime is over.
+	if s.pending != nil && s.pending.token == token {
+		s.clearPendingLocked()
 	}
 }
 
@@ -211,16 +323,26 @@ func (s *Service) ExportProjects(ctx context.Context) (ExportResult, error) {
 }
 
 // splitByDirectory separates projects whose directory exists on this computer
-// from those that are skipped.
-func splitByDirectory(projects []project.Project) ([]project.Project, []project.Skip) {
+// from those that are skipped. Directories are checked with the bounded
+// checker in chunks, each with its own deadline, so an unresponsive mount
+// marks its projects inaccessible instead of blocking the import.
+func (s *Service) splitByDirectory(ctx context.Context, projects []project.Project) ([]project.Project, []project.Skip) {
 	eligible := make([]project.Project, 0, len(projects))
 	skipped := []project.Skip{}
-	for _, p := range projects {
-		if state := directoryState(p.Path); state != DirectoryPresent {
-			skipped = append(skipped, project.Skip{Path: p.Path, Name: p.Name, Reason: skipReason(state)})
-			continue
+	for start := 0; start < len(projects); start += MaxInspectBatch {
+		chunk := projects[start:min(start+MaxInspectBatch, len(projects))]
+		paths := make([]string, len(chunk))
+		for i, p := range chunk {
+			paths[i] = p.Path
 		}
-		eligible = append(eligible, p)
+		for i, state := range s.dirs.States(ctx, paths, directoryCheckTimeout) {
+			p := chunk[i]
+			if state != DirectoryPresent {
+				skipped = append(skipped, project.Skip{Path: p.Path, Name: p.Name, Reason: skipReason(state)})
+				continue
+			}
+			eligible = append(eligible, p)
+		}
 	}
 	return eligible, skipped
 }

@@ -448,7 +448,7 @@ defineExpose({ focusList });
           v-for="project in projects.visible"
           :key="project.id"
           :project="project"
-          :inspection="git.inspections[project.id]"
+          :inspection="git.get(project.id)"
           :selected="project.id === projects.selectedId"
           :focusable="project.id === focusableId"
           :missing="git.isMissing(project.id)"

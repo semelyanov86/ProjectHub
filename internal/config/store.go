@@ -1,16 +1,23 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/semelyanov86/ProjectHub/internal/project"
 )
+
+// ErrProjectsChanged indicates projects.json changed after the revision a
+// conditional write was based on (see ReplaceProjectsWithBackup).
+var ErrProjectsChanged = errors.New("the project list changed in the meantime")
 
 // Store manages atomic persistence of ProjectHub JSON configuration files.
 type Store struct {
@@ -18,8 +25,13 @@ type Store struct {
 	dir string
 	now func() time.Time
 
+	// projects memoises the decoded catalog for the exact bytes of
+	// projects.json that were last read or written (see projectsSnapshot).
+	projects atomic.Pointer[projectsSnapshot]
+
 	hookMu           sync.Mutex
 	onProjectsChange func()
+	onDurability     func(error)
 }
 
 // DefaultDir resolves the ProjectHub configuration directory following the XDG Base Directory Specification.
@@ -47,13 +59,25 @@ func NewStore(dir string) (*Store, error) {
 	return &Store{dir: cleanDir, now: time.Now}, nil
 }
 
-// OnProjectsChanged registers fn to be called after every successful write of
-// projects.json (catalog mutations and replacement imports). fn runs after the
-// store lock is released and must not block; it replaces any earlier hook.
+// OnProjectsChanged registers fn to be called after every write that replaced
+// projects.json (catalog mutations and replacement imports), including writes
+// whose durability could not be confirmed. fn runs after the store lock is
+// released and must not block; it replaces any earlier hook.
 func (s *Store) OnProjectsChanged(fn func()) {
 	s.hookMu.Lock()
 	defer s.hookMu.Unlock()
 	s.onProjectsChange = fn
+}
+
+// OnDurabilityWarning registers fn to receive errors wrapping
+// ErrDurabilityUnconfirmed: writes that replaced their file (and are reported
+// as successful) but whose directory could not be synced. fn runs after the
+// store lock is released and must not block. Without a hook the warning is
+// logged without paths.
+func (s *Store) OnDurabilityWarning(fn func(error)) {
+	s.hookMu.Lock()
+	defer s.hookMu.Unlock()
+	s.onDurability = fn
 }
 
 func (s *Store) notifyProjectsChanged() {
@@ -63,6 +87,25 @@ func (s *Store) notifyProjectsChanged() {
 	if fn != nil {
 		fn()
 	}
+}
+
+// settle reports a write that replaced its file but could not be confirmed on
+// disk to the durability hook and turns it into a success; other errors are
+// returned unchanged. err must come from a single write: settle never sees a
+// durability warning joined with an unrelated failure.
+func (s *Store) settle(err error) error {
+	if err == nil || !errors.Is(err, ErrDurabilityUnconfirmed) {
+		return err
+	}
+	s.hookMu.Lock()
+	fn := s.onDurability
+	s.hookMu.Unlock()
+	if fn != nil {
+		fn(err)
+	} else {
+		log.Printf("warning: %s", Diagnostic(err))
+	}
+	return nil
 }
 
 // Dir returns the resolved configuration directory path.
@@ -76,12 +119,15 @@ func (s *Store) Dir() string {
 // never modified.
 func (s *Store) EnsureFiles() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if err := createIfMissing(s.SettingsPath(), DefaultSettings()); err != nil {
-		return err
+	settingsErr := createIfMissing(s.SettingsPath(), DefaultSettings())
+	var projectsErr error
+	if settingsErr == nil || errors.Is(settingsErr, ErrDurabilityUnconfirmed) {
+		projectsErr = createIfMissing(s.ProjectsPath(), DefaultProjectsFile())
 	}
-	return createIfMissing(s.ProjectsPath(), DefaultProjectsFile())
+	s.mu.Unlock()
+	// Each file is settled on its own: a durability warning for one must
+	// never turn a real failure of the other into a success.
+	return errors.Join(s.settle(settingsErr), s.settle(projectsErr))
 }
 
 func createIfMissing(path string, payload any) error {
@@ -118,7 +164,7 @@ func (s *Store) loadSettingsUnlocked() (Settings, error) {
 	settings := DefaultSettings()
 	settings.SchemaVersion = 0
 	path := s.SettingsPath()
-	found, err := readJSONFile(path, &settings)
+	found, err := readJSONObject(path, &settings)
 	if err != nil {
 		return Settings{}, err
 	}
@@ -143,10 +189,7 @@ func (s *Store) loadSettingsUnlocked() (Settings, error) {
 	return settings, nil
 }
 
-// SaveSettings validates and atomically writes settings.json.
-// If an existing settings.json on disk is unreadable, corrupted, or uses an unsupported
-// schema version, SaveSettings refuses to overwrite it so user data is never lost.
-func (s *Store) SaveSettings(settings Settings) error {
+func normalizeSettings(settings *Settings) {
 	if settings.CustomTerminal.Args == nil {
 		settings.CustomTerminal.Args = []string{}
 	}
@@ -156,17 +199,61 @@ func (s *Store) SaveSettings(settings Settings) error {
 	if settings.CloseBehavior == "" {
 		settings.CloseBehavior = CloseBehaviorTray
 	}
+}
+
+// SaveSettings validates and atomically writes settings.json.
+// If an existing settings.json on disk is unreadable, corrupted, or uses an unsupported
+// schema version, SaveSettings refuses to overwrite it so user data is never lost.
+func (s *Store) SaveSettings(settings Settings) error {
+	normalizeSettings(&settings)
 	if err := settings.Validate(); err != nil {
 		return err
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	err := s.saveSettingsUnlocked(settings)
+	s.mu.Unlock()
+	return s.settle(err)
+}
 
+func (s *Store) saveSettingsUnlocked(settings Settings) error {
 	if _, err := s.loadSettingsUnlocked(); err != nil {
 		return fmt.Errorf("refusing to overwrite unreadable existing settings: %w", err)
 	}
 	return writeJSONAtomic(s.SettingsPath(), settings)
+}
+
+// SavePreferences validates and writes settings edited in the user interface
+// and returns what was saved. The window geometry belongs to the native window
+// (see SaveWindowSize), so the stored width and height are kept instead of the
+// submitted ones, in the same locked transaction: a save based on an older
+// copy of the settings can never restore an outdated window size.
+func (s *Store) SavePreferences(settings Settings) (Settings, error) {
+	normalizeSettings(&settings)
+
+	s.mu.Lock()
+	saved, err := s.savePreferencesUnlocked(settings)
+	s.mu.Unlock()
+	if err := s.settle(err); err != nil {
+		return Settings{}, err
+	}
+	return saved, nil
+}
+
+func (s *Store) savePreferencesUnlocked(settings Settings) (Settings, error) {
+	current, err := s.loadSettingsUnlocked()
+	if err != nil {
+		return Settings{}, fmt.Errorf("refusing to overwrite unreadable existing settings: %w", err)
+	}
+	settings.Window.Width = current.Window.Width
+	settings.Window.Height = current.Window.Height
+	if err := settings.Validate(); err != nil {
+		return Settings{}, err
+	}
+	if err := writeJSONAtomic(s.SettingsPath(), settings); err != nil {
+		return settings, err
+	}
+	return settings, nil
 }
 
 // SaveWindowSize persists updated window dimensions when RememberSize is enabled.
@@ -179,8 +266,12 @@ func (s *Store) SaveWindowSize(width, height int) error {
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	err := s.saveWindowSizeUnlocked(width, height)
+	s.mu.Unlock()
+	return s.settle(err)
+}
 
+func (s *Store) saveWindowSizeUnlocked(width, height int) error {
 	current, err := s.loadSettingsUnlocked()
 	if err != nil {
 		return fmt.Errorf("refusing to persist window size over unreadable settings: %w", err)
@@ -198,36 +289,117 @@ func (s *Store) SaveWindowSize(width, height int) error {
 
 // LoadProjectsFile reads projects.json from disk, returning DefaultProjectsFile if it does not exist yet.
 func (s *Store) LoadProjectsFile() (ProjectsFile, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	return s.loadProjectsFileUnlocked()
-}
-
-func (s *Store) loadProjectsFileUnlocked() (ProjectsFile, error) {
-	pf := DefaultProjectsFile()
-	pf.SchemaVersion = 0
-	path := s.ProjectsPath()
-	found, err := readJSONFile(path, &pf)
+	snapshot, err := s.projectsSnapshot()
 	if err != nil {
 		return ProjectsFile{}, err
 	}
-	if !found {
-		return DefaultProjectsFile(), nil
-	}
-	if err := normalizeLoadedProjects(&pf); err != nil {
-		return ProjectsFile{}, fmt.Errorf("validate %s: %w", path, err)
-	}
-	return pf, nil
+	return ProjectsFile{SchemaVersion: snapshot.file.SchemaVersion, Projects: cloneProjects(snapshot.file.Projects)}, nil
 }
 
-// LoadProjects satisfies project.Loader by returning the validated list of projects.
+// LoadProjects satisfies project.Storage by returning the validated list of projects.
 func (s *Store) LoadProjects() ([]project.Project, error) {
-	pf, err := s.LoadProjectsFile()
+	snapshot, err := s.projectsSnapshot()
 	if err != nil {
 		return nil, err
 	}
-	return cloneProjects(pf.Projects), nil
+	return cloneProjects(snapshot.file.Projects), nil
+}
+
+// LoadProjectsWithRevision returns the catalog together with its revision,
+// read in one step. The revision identifies the exact content of
+// projects.json and can be passed to ReplaceProjectsWithBackup.
+func (s *Store) LoadProjectsWithRevision() ([]project.Project, string, error) {
+	snapshot, err := s.projectsSnapshot()
+	if err != nil {
+		return nil, "", err
+	}
+	return cloneProjects(snapshot.file.Projects), snapshot.Revision(), nil
+}
+
+// LookupProjects satisfies project.Storage: it returns copies of the projects
+// with the given IDs, in the order of ids; unknown IDs are omitted. Only the
+// requested records are copied, so inspecting a large catalog in batches does
+// not copy the whole catalog for every batch.
+func (s *Store) LookupProjects(ids []string) ([]project.Project, error) {
+	snapshot, err := s.projectsSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	index := snapshot.byID()
+	found := make([]project.Project, 0, len(ids))
+	for _, id := range ids {
+		if i, ok := index[id]; ok {
+			found = append(found, cloneProject(snapshot.file.Projects[i]))
+		}
+	}
+	return found, nil
+}
+
+// projectsSnapshot returns the current catalog. The snapshot is shared and
+// must never be modified.
+func (s *Store) projectsSnapshot() (*projectsSnapshot, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.loadProjectsUnlocked()
+}
+
+// loadProjectsUnlocked reads projects.json and returns its snapshot. The file
+// is read on every call so external changes are always seen; decoding and
+// validation are skipped when its content equals the cached snapshot.
+func (s *Store) loadProjectsUnlocked() (*projectsSnapshot, error) {
+	path := s.ProjectsPath()
+	cached := s.projects.Load()
+	var cachedData []byte
+	if cached != nil {
+		cachedData = cached.data
+	}
+	data, found, unchanged, err := readIfChanged(path, cachedData)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return newProjectsSnapshot(nil, DefaultProjectsFile()), nil
+	}
+	if unchanged {
+		return cached, nil
+	}
+	pf, _, err := decodeProjectsDocument(data, 0, ErrCorruptedConfig, path)
+	if err != nil {
+		return nil, err
+	}
+	if err := normalizeLoadedProjects(&pf); err != nil {
+		return nil, fmt.Errorf("validate %s: %w", path, err)
+	}
+	snapshot := newProjectsSnapshot(data, pf)
+	s.projects.Store(snapshot)
+	return snapshot, nil
+}
+
+// writeProjectsUnlocked writes pf to projects.json and caches it as the
+// current snapshot. It reports whether the file was replaced; err is then nil
+// or wraps ErrDurabilityUnconfirmed. The caller holds the write lock.
+func (s *Store) writeProjectsUnlocked(pf ProjectsFile) (bool, error) {
+	data, err := encodeJSON(pf)
+	if err != nil {
+		return false, fmt.Errorf("%s: %w", s.ProjectsPath(), err)
+	}
+	err = writeFileAtomic(s.ProjectsPath(), data)
+	if err != nil && !errors.Is(err, ErrDurabilityUnconfirmed) {
+		return false, err
+	}
+	s.projects.Store(decodeSnapshot(data, s.ProjectsPath()))
+	return true, err
+}
+
+// decodeSnapshot decodes bytes that were just written, so the cached
+// snapshot is exactly what reading the file returns (timestamps included).
+// It returns nil, which makes the next read decode the file, if that fails.
+func decodeSnapshot(data []byte, path string) *projectsSnapshot {
+	pf, _, err := decodeProjectsDocument(data, 0, ErrCorruptedConfig, path)
+	if err != nil || normalizeLoadedProjects(&pf) != nil {
+		return nil
+	}
+	return newProjectsSnapshot(data, pf)
 }
 
 // SaveProjectsFile validates and atomically writes projects.json.
@@ -237,50 +409,64 @@ func (s *Store) SaveProjectsFile(pf ProjectsFile) error {
 	if pf.SchemaVersion == 0 {
 		pf.SchemaVersion = CurrentProjectsSchemaVersion
 	}
-	if pf.Projects == nil {
-		pf.Projects = []project.Project{}
-	}
+	pf.Projects = cloneProjects(pf.Projects)
 	if err := pf.Validate(); err != nil {
 		return err
 	}
-	if err := s.saveProjectsFile(pf); err != nil {
+	replaced, err := s.saveProjectsFile(pf)
+	if !replaced {
 		return err
 	}
-	s.notifyProjectsChanged()
+	s.reportReplaced(err)
 	return nil
 }
 
-func (s *Store) saveProjectsFile(pf ProjectsFile) error {
+func (s *Store) saveProjectsFile(pf ProjectsFile) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, err := s.loadProjectsFileUnlocked(); err != nil {
-		return fmt.Errorf("refusing to overwrite unreadable existing projects: %w", err)
+	if _, err := s.loadProjectsUnlocked(); err != nil {
+		return false, fmt.Errorf("refusing to overwrite unreadable existing projects: %w", err)
 	}
-	return writeJSONAtomic(s.ProjectsPath(), pf)
+	return s.writeProjectsUnlocked(pf)
+}
+
+// reportReplaced runs the hooks after projects.json was replaced; err is nil
+// or wraps ErrDurabilityUnconfirmed.
+func (s *Store) reportReplaced(err error) {
+	if settleErr := s.settle(err); settleErr != nil {
+		// Unreachable: callers pass only nil or durability errors.
+		log.Printf("warning: %s", Diagnostic(settleErr))
+	}
+	s.notifyProjectsChanged()
 }
 
 // UpdateProjects applies mutate to a deep copy of the catalog under the store lock.
 // Mutator errors are returned unchanged, and invalid or unreadable catalogs are never overwritten.
-// The returned committed projects are a deep copy and are never nil.
+// The returned committed projects are a deep copy and are never nil. A write
+// that replaced projects.json but could not be confirmed on disk is reported
+// as successful (see OnDurabilityWarning), so callers never retry a change
+// that has already been applied.
 func (s *Store) UpdateProjects(mutate func([]project.Project) ([]project.Project, error)) ([]project.Project, error) {
 	committed, err := s.updateProjects(mutate)
-	if err != nil {
+	if committed == nil {
 		return nil, err
 	}
-	s.notifyProjectsChanged()
+	s.reportReplaced(err)
 	return committed, nil
 }
 
+// updateProjects returns non-nil committed projects exactly when projects.json
+// was replaced; err is then nil or wraps ErrDurabilityUnconfirmed.
 func (s *Store) updateProjects(mutate func([]project.Project) ([]project.Project, error)) ([]project.Project, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	current, err := s.loadProjectsFileUnlocked()
+	current, err := s.loadProjectsUnlocked()
 	if err != nil {
 		return nil, err
 	}
-	updated, err := mutate(cloneProjects(current.Projects))
+	updated, err := mutate(cloneProjects(current.file.Projects))
 	if err != nil {
 		return nil, err
 	}
@@ -288,25 +474,18 @@ func (s *Store) updateProjects(mutate func([]project.Project) ([]project.Project
 	if err := pf.Validate(); err != nil {
 		return nil, err
 	}
-	if err := writeJSONAtomic(s.ProjectsPath(), pf); err != nil {
+	replaced, err := s.writeProjectsUnlocked(pf)
+	if !replaced {
 		return nil, err
 	}
-	return cloneProjects(pf.Projects), nil
+	return cloneProjects(pf.Projects), err
 }
 
-func cloneProjects(projects []project.Project) []project.Project {
-	out := make([]project.Project, len(projects))
-	copy(out, projects)
-	for i := range out {
-		if out[i].LastOpened != nil {
-			opened := *out[i].LastOpened
-			out[i].LastOpened = &opened
-		}
-	}
-	return out
-}
-
-func readJSONFile(path string, target any) (bool, error) {
+// readJSONObject decodes the JSON object stored at path into target, which
+// holds the defaults for absent fields. It reports found=false when the file
+// does not exist. Content that is not a JSON object (for example null or an
+// array) is reported as corrupted rather than silently loaded as defaults.
+func readJSONObject(path string, target any) (bool, error) {
 	cleanPath := filepath.Clean(path)
 	data, err := os.ReadFile(cleanPath)
 	if err != nil {
@@ -315,71 +494,11 @@ func readJSONFile(path string, target any) (bool, error) {
 		}
 		return false, fmt.Errorf("read %s: %w", cleanPath, err)
 	}
+	if !bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) {
+		return true, fmt.Errorf("%w: %s: the document must be a JSON object", ErrCorruptedConfig, cleanPath)
+	}
 	if err := json.Unmarshal(data, target); err != nil {
 		return true, fmt.Errorf("%w: %s: %w", ErrCorruptedConfig, cleanPath, err)
 	}
 	return true, nil
-}
-
-func writeJSONAtomic(path string, payload any) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create config directory %s: %w", dir, err)
-	}
-
-	encoded, err := json.MarshalIndent(payload, "", "  ")
-	if err != nil {
-		return fmt.Errorf("encode JSON for %s: %w", path, err)
-	}
-	encoded = append(encoded, '\n')
-
-	tmpFile, err := os.CreateTemp(dir, ".tmp-*.json")
-	if err != nil {
-		return fmt.Errorf("create temp file in %s: %w", dir, err)
-	}
-	tmpPath := tmpFile.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if err := tmpFile.Chmod(0o600); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("set permissions on temp file %s: %w", tmpPath, err)
-	}
-	if _, err := tmpFile.Write(encoded); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("write temp file %s: %w", tmpPath, err)
-	}
-	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("sync temp file %s: %w", tmpPath, err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		return fmt.Errorf("close temp file %s: %w", tmpPath, err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("replace %s: %w", path, err)
-	}
-	cleanup = false
-	return syncDir(dir)
-}
-
-// syncDir flushes a directory entry change (a rename or a newly created file)
-// to disk, so a crash right after a save cannot resurrect the old file.
-func syncDir(dir string) error {
-	d, err := os.Open(filepath.Clean(dir))
-	if err != nil {
-		return fmt.Errorf("open config directory %s: %w", dir, err)
-	}
-	if err := d.Sync(); err != nil {
-		_ = d.Close()
-		return fmt.Errorf("sync config directory %s: %w", dir, err)
-	}
-	if err := d.Close(); err != nil {
-		return fmt.Errorf("close config directory %s: %w", dir, err)
-	}
-	return nil
 }

@@ -116,7 +116,7 @@ describe('git store', () => {
     expect(batches.map((ids) => ids.length)).toEqual([24, 6]);
     expect(batches[0]?.[0]).toBe('p29');
     expect(batches.flat()).toEqual(['p29', ...Array.from({ length: 29 }, (_, i) => `p${i}`)]);
-    expect(Object.keys(store.inspections)).toHaveLength(30);
+    expect(store.size).toBe(30);
     expect(store.get('p29')).toEqual(inspection('p29'));
     expect(store.lastRefreshAt).toBe(now);
     expect(store.refreshing).toBe(false);
@@ -149,7 +149,10 @@ describe('git store', () => {
     projects.projects = [project('moved', { path: '/new/path' }), project('kept')];
     resolve(['removed', 'moved', 'kept'].map((id) => inspection(id)));
     await pending;
-    expect(store.inspections).toEqual({ kept: inspection('kept') });
+    expect(store.size).toBe(1);
+    expect(store.get('kept')).toEqual(inspection('kept'));
+    expect(store.get('moved')).toBeUndefined();
+    expect(store.get('removed')).toBeUndefined();
   });
   it('coalesces overlapping refreshes into one trailing full pass', async () => {
     useProjectsStore().projects = [project('a')];
@@ -219,4 +222,85 @@ describe('git store', () => {
     expect(store.get('b')).toEqual(inspection('b'));
     expect(store.gitUnavailable).toBe(false);
   });
+
+  it.each(['constructor', '__proto__', 'toString', 'hasOwnProperty'])(
+    'handles the project id %s like any other id',
+    async (id) => {
+      useProjectsStore().projects = [project(id)];
+      const store = useGitStore();
+      expect(store.get(id)).toBeUndefined();
+      expect(store.isMissing(id)).toBe(false);
+      expect(store.gitUnavailable).toBe(false);
+      vi.mocked(backend.inspectProjects).mockResolvedValue([
+        inspection(id, { directory: DirectoryState.DirectoryMissing }),
+      ]);
+      await store.refreshAll();
+      expect(store.get(id)?.projectId).toBe(id);
+      expect(store.isMissing(id)).toBe(true);
+      store.forget(id);
+      expect(store.get(id)).toBeUndefined();
+      expect(store.size).toBe(0);
+    },
+  );
+  it('never shows the result of an old path for a project that kept its id', async () => {
+    const projects = useProjectsStore();
+    projects.projects = [project('a')];
+    vi.mocked(backend.inspectProjects).mockResolvedValueOnce([
+      inspection('a', { directory: DirectoryState.DirectoryMissing }),
+    ]);
+    const store = useGitStore();
+    await store.refreshAll();
+    expect(store.isMissing('a')).toBe(true);
+    // The project is replaced with the same id and a new path, and the next refresh fails.
+    projects.projects = [project('a', { path: '/code/new-a' })];
+    vi.mocked(backend.inspectProjects).mockRejectedValueOnce(new Error('boom'));
+    await store.refreshAll();
+    expect(store.isMissing('a')).toBe(false);
+    expect(store.get('a')).toBeUndefined();
+    expect(store.size).toBe(0);
+  });
+  it('drops the unavailable-Git warning of removed projects', async () => {
+    const projects = useProjectsStore();
+    projects.projects = [project('gone'), project('kept')];
+    const unavailable = inspection('gone');
+    unavailable.git.state = GitState.StateUnavailable;
+    vi.mocked(backend.inspectProjects).mockResolvedValueOnce([unavailable, inspection('kept')]);
+    const store = useGitStore();
+    await store.refreshAll();
+    expect(store.gitUnavailable).toBe(true);
+    projects.projects = [project('kept')];
+    expect(store.gitUnavailable).toBe(false);
+    vi.mocked(backend.inspectProjects).mockResolvedValueOnce([inspection('kept')]);
+    await store.refreshAll();
+    expect(store.gitUnavailable).toBe(false);
+    expect(store.size).toBe(1);
+  });
+  it.each(['full refresh answers last', 'targeted refresh answers last'])(
+    'keeps the result of the most recently started request when the %s',
+    async (order) => {
+      useProjectsStore().projects = [project('a')];
+      const answers: Array<(results: ProjectInspection[]) => void> = [];
+      vi.mocked(backend.inspectProjects).mockImplementation(
+        () => new Promise((done) => answers.push(done)),
+      );
+      const store = useGitStore();
+      const full = store.refreshAll();
+      const targeted = store.refreshProjects(['a']);
+      const older = inspection('a', { directory: DirectoryState.DirectoryMissing });
+      const newer = inspection('a', { checkedAt: 'newer' });
+      if (order === 'full refresh answers last') {
+        answers[1]?.([newer]);
+        await targeted;
+        answers[0]?.([older]);
+        await full;
+      } else {
+        answers[0]?.([older]);
+        await full;
+        answers[1]?.([newer]);
+        await targeted;
+      }
+      expect(store.get('a')).toEqual(newer);
+      expect(store.isMissing('a')).toBe(false);
+    },
+  );
 });

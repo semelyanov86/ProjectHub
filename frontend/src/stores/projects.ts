@@ -40,19 +40,51 @@ export const useProjectsStore = defineStore('projects', () => {
     recent: projects.value.filter((p) => Boolean(p.lastOpened)).length,
   }));
 
-  const selected = computed(() => projects.value.find((p) => p.id === selectedId.value) ?? null);
+  /** Index by ID, rebuilt when the list changes; lookups are O(1). */
+  const index = computed(() => new Map(projects.value.map((p, i) => [p.id, i])));
+
+  const selected = computed(() =>
+    selectedId.value === null ? null : (byId(selectedId.value) ?? null),
+  );
 
   function byId(id: string): Project | undefined {
-    return projects.value.find((p) => p.id === id);
+    const i = index.value.get(id);
+    return i === undefined ? undefined : projects.value[i];
   }
 
+  /** Inserts a new project or replaces the one with the same ID. */
   function upsert(project: Project): void {
-    const index = projects.value.findIndex((p) => p.id === project.id);
-    if (index >= 0) {
-      projects.value.splice(index, 1, project);
-    } else {
+    if (!replaceExisting(project)) {
       projects.value.push(project);
     }
+  }
+
+  /**
+   * Replaces the project with the same ID; a response for a project that was
+   * removed in the meantime is ignored instead of adding it back.
+   */
+  function replaceExisting(project: Project): boolean {
+    const i = index.value.get(project.id);
+    if (i === undefined) return false;
+    projects.value.splice(i, 1, project);
+    return true;
+  }
+
+  /**
+   * Runs mutations of one project in the order they were requested, so a
+   * slow response (for example a favorite toggle) can never be applied after
+   * a later removal of the same project.
+   */
+  const pendingById = new Map<string, Promise<unknown>>();
+  function serialized<T>(id: string, run: () => Promise<T>): Promise<T> {
+    const previous = pendingById.get(id) ?? Promise.resolve();
+    const next = previous.then(run, run);
+    const settled = next.catch(() => undefined);
+    pendingById.set(id, settled);
+    void settled.then(() => {
+      if (pendingById.get(id) === settled) pendingById.delete(id);
+    });
+    return next;
   }
 
   let loadGeneration = 0;
@@ -112,14 +144,20 @@ export const useProjectsStore = defineStore('projects', () => {
   }
 
   /** Updates a project; validation errors are rethrown for display in the dialog. */
-  async function update(id: string, input: ProjectInput): Promise<Project> {
-    const updated = await backend.updateProject(id, input);
-    upsert(updated);
-    mutationCount += 1;
-    return updated;
+  function update(id: string, input: ProjectInput): Promise<Project> {
+    return serialized(id, async () => {
+      const updated = await backend.updateProject(id, input);
+      replaceExisting(updated);
+      mutationCount += 1;
+      return updated;
+    });
   }
 
-  async function remove(id: string): Promise<boolean> {
+  function remove(id: string): Promise<boolean> {
+    return serialized(id, () => removeNow(id));
+  }
+
+  async function removeNow(id: string): Promise<boolean> {
     const project = byId(id);
     try {
       await backend.removeProject(id);
@@ -139,15 +177,17 @@ export const useProjectsStore = defineStore('projects', () => {
     }
   }
 
-  async function setFavorite(id: string, favorite: boolean): Promise<boolean> {
-    try {
-      upsert(await backend.setFavorite(id, favorite));
-      mutationCount += 1;
-      return true;
-    } catch (err) {
-      notifications.error('Could not update favorite', errorMessage(err));
-      return false;
-    }
+  function setFavorite(id: string, favorite: boolean): Promise<boolean> {
+    return serialized(id, async () => {
+      try {
+        replaceExisting(await backend.setFavorite(id, favorite));
+        mutationCount += 1;
+        return true;
+      } catch (err) {
+        notifications.error('Could not update favorite', errorMessage(err));
+        return false;
+      }
+    });
   }
 
   function toggleFavorite(id: string): Promise<boolean> {
@@ -162,11 +202,9 @@ export const useProjectsStore = defineStore('projects', () => {
       const result = target
         ? await backend.openProject(id, target)
         : await backend.openProjectDefault(id);
-      const index = projects.value.findIndex(
-        (p) => p.id === result.project.id && p.path === result.project.path,
-      );
-      if (index >= 0) {
-        projects.value.splice(index, 1, result.project);
+      const current = byId(result.project.id);
+      if (current && current.path === result.project.path) {
+        replaceExisting(result.project);
         mutationCount += 1;
       }
       if (result.warning) {

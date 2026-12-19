@@ -24,12 +24,12 @@ func (s *Service) GetSettings() (Settings, error) {
 	return s.store.LoadSettings()
 }
 
-// UpdateSettings validates and atomically persists user settings.
+// UpdateSettings validates and atomically persists user settings and returns
+// what was saved. The window width and height are owned by the native window
+// and kept from the stored settings (see Store.SavePreferences), so a save
+// based on an older copy of the settings never restores an outdated size.
 func (s *Service) UpdateSettings(settings Settings) (Settings, error) {
-	if err := s.store.SaveSettings(settings); err != nil {
-		return Settings{}, err
-	}
-	saved, err := s.store.LoadSettings()
+	saved, err := s.store.SavePreferences(settings)
 	if err != nil {
 		return Settings{}, err
 	}

@@ -1,4 +1,4 @@
-import { computed, ref, shallowRef } from 'vue';
+import { computed, ref, shallowRef, triggerRef } from 'vue';
 import { defineStore } from 'pinia';
 import { backend, DirectoryState, GitState } from '@/services/backend';
 import type { ProjectInspection } from '@/services/backend';
@@ -11,32 +11,49 @@ export const INSPECT_BATCH_SIZE = 24;
 /** Git data older than this is refreshed when the window regains focus. */
 export const STALE_AFTER_MS = 60_000;
 
+interface Entry {
+  inspection: ProjectInspection;
+  /** Start order of the request that produced the inspection. */
+  seq: number;
+}
+
 /**
  * Live directory and Git state per project. Loaded asynchronously in batches
  * so the UI renders immediately; never polled — refreshed on startup, on
  * explicit request, after catalog changes, and on focus when stale.
+ *
+ * Results are kept in a Map (any valid project ID is a safe key, including
+ * names such as "constructor") and are only used while they describe the
+ * project's current path. A response is applied only if its request started
+ * after the one that produced the stored result for the same ID and path, so
+ * a slow full refresh never overwrites a newer targeted one.
  */
 export const useGitStore = defineStore('git', () => {
   const projectsStore = useProjectsStore();
   const notifications = useNotificationsStore();
 
-  const inspections = shallowRef<Record<string, ProjectInspection>>({});
+  const entries = shallowRef(new Map<string, Entry>());
   const refreshing = ref(false);
   const lastRefreshAt = ref(0);
 
+  let requestSeq = 0;
   let fullRefresh: Promise<void> | null = null;
   let fullRefreshQueued = false;
 
-  const gitUnavailable = computed(() =>
-    Object.values(inspections.value).some((i) => i.git.state === GitState.StateUnavailable),
-  );
-
+  /** The inspection of the project's current path, if any. */
   function get(id: string): ProjectInspection | undefined {
-    return inspections.value[id];
+    const entry = entries.value.get(id);
+    if (!entry) return undefined;
+    const project = projectsStore.byId(id);
+    return project && project.path === entry.inspection.path ? entry.inspection : undefined;
   }
 
+  const gitUnavailable = computed(() =>
+    projectsStore.projects.some((p) => get(p.id)?.git.state === GitState.StateUnavailable),
+  );
+
   function isMissing(id: string): boolean {
-    const directory = inspections.value[id]?.directory;
+    const directory = get(id)?.directory;
     return directory !== undefined && directory !== DirectoryState.DirectoryPresent;
   }
 
@@ -50,9 +67,36 @@ export const useGitStore = defineStore('git', () => {
     ];
   }
 
+  /** Drops results of removed projects and of paths that changed. */
+  function prune(): void {
+    let changed = false;
+    for (const [id, entry] of entries.value) {
+      if (projectsStore.byId(id)?.path !== entry.inspection.path) {
+        entries.value.delete(id);
+        changed = true;
+      }
+    }
+    if (changed) triggerRef(entries);
+  }
+
+  function apply(results: readonly ProjectInspection[], seq: number): void {
+    let changed = false;
+    for (const result of results) {
+      const project = projectsStore.byId(result.projectId);
+      // Discard results for projects removed or moved while the call ran.
+      if (!project || project.path !== result.path) continue;
+      const current = entries.value.get(result.projectId);
+      if (current && current.inspection.path === result.path && current.seq > seq) continue;
+      entries.value.set(result.projectId, { inspection: result, seq });
+      changed = true;
+    }
+    if (changed) triggerRef(entries);
+  }
+
   async function inspect(ids: readonly string[]): Promise<boolean> {
     for (let start = 0; start < ids.length; start += INSPECT_BATCH_SIZE) {
       const batch = ids.slice(start, start + INSPECT_BATCH_SIZE);
+      const seq = ++requestSeq;
       let results: ProjectInspection[];
       try {
         results = await backend.inspectProjects(batch);
@@ -60,15 +104,7 @@ export const useGitStore = defineStore('git', () => {
         notifications.error('Could not refresh project status', errorMessage(err));
         return false;
       }
-      const next = { ...inspections.value };
-      for (const result of results) {
-        const project = projectsStore.byId(result.projectId);
-        // Discard results for projects removed or moved while the call ran.
-        if (project && project.path === result.path) {
-          next[result.projectId] = result;
-        }
-      }
-      inspections.value = next;
+      apply(results, seq);
     }
     return true;
   }
@@ -90,6 +126,7 @@ export const useGitStore = defineStore('git', () => {
     fullRefresh = (async () => {
       do {
         fullRefreshQueued = false;
+        prune();
         const ok = await inspect(orderedIds());
         if (ok) {
           lastRefreshAt.value = Date.now();
@@ -111,20 +148,22 @@ export const useGitStore = defineStore('git', () => {
   }
 
   function forget(id: string): void {
-    if (id in inspections.value) {
-      const next = { ...inspections.value };
-      delete next[id];
-      inspections.value = next;
+    if (entries.value.delete(id)) {
+      triggerRef(entries);
     }
   }
 
+  /** Number of stored results (including ones not yet pruned). */
+  const size = computed(() => entries.value.size);
+
   return {
-    inspections,
     refreshing,
     lastRefreshAt,
     gitUnavailable,
+    size,
     get,
     isMissing,
+    prune,
     refreshProjects,
     refreshAll,
     refreshIfStale,

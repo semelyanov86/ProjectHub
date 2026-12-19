@@ -103,22 +103,34 @@ func (r *OSRunner) Run(ctx context.Context, c Command) (Result, error) {
 		ExitCode:  exitCode(cmd),
 		Truncated: stdout.truncated || stderr.truncated,
 	}
+	// Any unsuccessful run (a timeout, a non-zero exit, or output pipes held
+	// open after exit) ends the whole process group: descendants of a bounded
+	// command must never outlive Run. Go reports a non-zero exit in preference
+	// to exec.ErrWaitDelay, so the decision cannot rely on ErrWaitDelay alone.
+	// The group is killed right after the leader was reaped; its ID cannot be
+	// reused while any member is alive, and an empty group yields ESRCH.
+	// Successful runs keep their group: a launcher such as gio may leave the
+	// application it started running in it.
+	var cleanupErr error
+	if err != nil {
+		cleanupErr = killProcessGroup(cmd)
+		if errors.Is(cleanupErr, os.ErrProcessDone) {
+			cleanupErr = nil
+		}
+	}
 	waitDelayExpired := errors.Is(err, exec.ErrWaitDelay)
-	if ctx.Err() != nil || waitDelayExpired {
-		// Descendants may outlive the group leader (after a timeout, or while
-		// holding the output pipes open); never leave them running.
-		_ = killProcessGroup(cmd)
-	}
 	if err == nil || (waitDelayExpired && ctx.Err() == nil && result.ExitCode == 0) {
-		return result, nil
+		return result, cleanupErr
 	}
+	var runErr error
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return result, fmt.Errorf("%s: %w", c.Path, ctxErr)
+		runErr = fmt.Errorf("%s: %w", c.Path, ctxErr)
+	} else if _, ok := errors.AsType[*exec.ExitError](err); ok {
+		runErr = fmt.Errorf("%s exited with code %d: %w", c.Path, result.ExitCode, err)
+	} else {
+		runErr = fmt.Errorf("%w: %s: %w", ErrNotStarted, c.Path, err)
 	}
-	if _, ok := errors.AsType[*exec.ExitError](err); ok {
-		return result, fmt.Errorf("%s exited with code %d: %w", c.Path, result.ExitCode, err)
-	}
-	return result, fmt.Errorf("%w: %s: %w", ErrNotStarted, c.Path, err)
+	return result, errors.Join(runErr, cleanupErr)
 }
 
 // Start implements Runner.
@@ -135,9 +147,11 @@ func (r *OSRunner) Start(c Command) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("%w: %s: %w", ErrNotStarted, c.Path, err)
 	}
-	// Reap the child so it never lingers as a zombie; Process.Release would not.
+	// Reap the child so it never lingers as a zombie; Process.Release would
+	// not. The goroutine ends when the application exits; ProjectHub never
+	// waits for it, so quitting leaves the user's application running.
 	go func() {
-		_ = cmd.Wait()
+		cmd.Wait() //nolint:errcheck,gosec // The exit status of a detached application is intentionally unused.
 	}()
 	return nil
 }

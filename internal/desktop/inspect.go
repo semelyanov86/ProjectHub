@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/semelyanov86/ProjectHub/internal/git"
@@ -19,6 +20,12 @@ const MaxInspectBatch = 64
 // directory on an unresponsive network mount (stale NFS or SSHFS) is reported
 // as inaccessible instead of blocking the whole refresh.
 const directoryCheckTimeout = 2 * time.Second
+
+// maxActiveDirectoryChecks bounds the filesystem checks running at the same
+// time across all calls. A check blocked by an unresponsive mount keeps its
+// slot (and its goroutine) until the system call returns, so repeated
+// refreshes cannot accumulate blocked checks beyond this limit.
+const maxActiveDirectoryChecks = MaxInspectBatch
 
 // DirectoryState describes whether a project's directory is usable.
 type DirectoryState string
@@ -47,30 +54,21 @@ func (s *Service) InspectProjects(ctx context.Context, ids []string) ([]ProjectI
 	if len(ids) > MaxInspectBatch {
 		return nil, fmt.Errorf("inspect at most %d projects per call (got %d)", MaxInspectBatch, len(ids))
 	}
-	projects, err := s.deps.Catalog.List()
+	projects, err := s.deps.Catalog.Lookup(ids)
 	if err != nil {
 		return nil, err
 	}
-	byID := make(map[string]int, len(projects))
-	for i, p := range projects {
-		byID[p.ID] = i
-	}
 
-	results := make([]ProjectInspection, 0, len(ids))
-	paths := make([]string, 0, len(ids))
-	for _, id := range ids {
-		i, ok := byID[id]
-		if !ok {
-			continue
-		}
-		p := projects[i]
-		results = append(results, ProjectInspection{ProjectID: p.ID, Path: p.Path})
-		paths = append(paths, p.Path)
+	results := make([]ProjectInspection, len(projects))
+	paths := make([]string, len(projects))
+	for i, p := range projects {
+		results[i] = ProjectInspection{ProjectID: p.ID, Path: p.Path}
+		paths[i] = p.Path
 	}
 
 	var gitDirs []string
 	var gitIndexes []int
-	for i, state := range directoryStates(ctx, paths, directoryCheckTimeout, directoryState) {
+	for i, state := range s.dirs.States(ctx, paths, directoryCheckTimeout) {
 		results[i].Directory = state
 		if state == DirectoryPresent {
 			gitDirs = append(gitDirs, results[i].Path)
@@ -89,40 +87,118 @@ func (s *Service) InspectProjects(ctx context.Context, ids []string) ([]ProjectI
 	return results, nil
 }
 
-// directoryStates checks all paths concurrently. Checks that have not finished
-// when timeout expires or ctx ends are reported as DirectoryInaccessible; their
-// goroutines finish on their own once the filesystem answers.
-func directoryStates(
-	ctx context.Context,
-	paths []string,
-	timeout time.Duration,
-	check func(string) DirectoryState,
-) []DirectoryState {
-	type checked struct {
-		index int
-		state DirectoryState
+// directoryChecker runs directory checks with a global concurrency limit.
+// Concurrent requests for the same path share one check, a slot is taken
+// before a check goroutine starts and released only when the check has really
+// returned, and callers wait for answers at most until their deadline.
+type directoryChecker struct {
+	check func(string) DirectoryState
+	slots chan struct{}
+
+	mu       sync.Mutex
+	inflight map[string]*directoryCall
+}
+
+type directoryCall struct {
+	done  chan struct{}
+	state DirectoryState
+}
+
+func newDirectoryChecker(check func(string) DirectoryState, limit int) *directoryChecker {
+	return &directoryChecker{
+		check:    check,
+		slots:    make(chan struct{}, limit),
+		inflight: make(map[string]*directoryCall),
 	}
+}
+
+// States checks paths concurrently and waits at most timeout, or until ctx
+// ends. Paths whose check has not answered by then (including checks that
+// could not start because every slot is taken) are reported as
+// DirectoryInaccessible: not proven missing, only not confirmed usable.
+func (c *directoryChecker) States(ctx context.Context, paths []string, timeout time.Duration) []DirectoryState {
+	states, _ := c.checkPaths(ctx, paths, timeout)
+	return states
+}
+
+// State checks one path. answered is false when no answer arrived in time.
+func (c *directoryChecker) State(ctx context.Context, path string, timeout time.Duration) (DirectoryState, bool) {
+	states, answered := c.checkPaths(ctx, []string{path}, timeout)
+	return states[0], answered[0]
+}
+
+func (c *directoryChecker) checkPaths(ctx context.Context, paths []string, timeout time.Duration) ([]DirectoryState, []bool) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	states := make([]DirectoryState, len(paths))
+	answered := make([]bool, len(paths))
+	calls := make([]*directoryCall, len(paths))
 	for i := range states {
 		states[i] = DirectoryInaccessible
 	}
-	done := make(chan checked, len(paths)) // buffered: late checks never block
 	for i, path := range paths {
-		go func() { done <- checked{index: i, state: check(path)} }()
+		call, ok := c.start(ctx, path)
+		if !ok {
+			break
+		}
+		calls[i] = call
 	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	for range paths {
+	for i, call := range calls {
+		if call == nil {
+			continue
+		}
 		select {
-		case result := <-done:
-			states[result.index] = result.state
-		case <-timer.C:
-			return states
+		case <-call.done:
+			states[i], answered[i] = call.state, true
 		case <-ctx.Done():
-			return states
+			// Past the deadline, keep only the answers that already arrived.
+			select {
+			case <-call.done:
+				states[i], answered[i] = call.state, true
+			default:
+			}
 		}
 	}
-	return states
+	return states, answered
+}
+
+// start joins the running check of path or starts a new one once a slot is
+// free. It returns false when ctx ends before that.
+func (c *directoryChecker) start(ctx context.Context, path string) (*directoryCall, bool) {
+	if call := c.running(path); call != nil {
+		return call, true
+	}
+	select {
+	case c.slots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, false
+	}
+	c.mu.Lock()
+	if call, ok := c.inflight[path]; ok {
+		c.mu.Unlock()
+		<-c.slots
+		return call, true
+	}
+	call := &directoryCall{done: make(chan struct{})}
+	c.inflight[path] = call
+	c.mu.Unlock()
+
+	go func() {
+		state := c.check(path)
+		c.mu.Lock()
+		delete(c.inflight, path)
+		call.state = state
+		c.mu.Unlock()
+		<-c.slots
+		close(call.done)
+	}()
+	return call, true
+}
+
+func (c *directoryChecker) running(path string) *directoryCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.inflight[path]
 }
 
 func directoryState(path string) DirectoryState {

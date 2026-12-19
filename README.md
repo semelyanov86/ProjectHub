@@ -120,11 +120,13 @@ Status is refreshed on startup, after changes to the catalog, with the refresh b
 
 ### System tray
 
-The tray menu offers **Open ProjectHub**, your **recent projects** (opened in their effective editor), **Settings…** and **Quit ProjectHub**. By default, closing the window hides ProjectHub to the tray; to quit instead, choose **Preferences → Window → When the window is closed → Quit ProjectHub**. If no tray is available, closing the window always quits.
+The tray menu offers **Open ProjectHub**, your **recent projects** (opened in their effective editor), **Settings…** and **Quit ProjectHub**. By default, closing the window hides ProjectHub to the tray; to quit instead, choose **Preferences → Window → When the window is closed → Quit ProjectHub**. If no tray is available, closing the window always quits. If the tray host disappears while the window is hidden (for example when the AppIndicator extension is disabled) and does not come back within 30 seconds, ProjectHub shows the window again, so it never keeps running without a way to reach it.
 
 ### Import and export
 
-Use **Export projects…** and **Import projects…** in the toolbar's **⋯** menu. An import shows a preview of new, duplicate and missing directories first. In both modes, projects whose directory does not exist on this computer are skipped. **Merge** adds new projects, keeps existing ones and skips paths that are already registered; **Replace** swaps the whole catalog after confirmation and saves a backup of the previous `projects.json` next to it (`projects.json.bak-<UTC timestamp>`). Imports accept files up to 10 MiB and 10,000 projects; paths stay local, no project files are copied.
+Use **Export projects…** and **Import projects…** in the toolbar's **⋯** menu. An import shows a preview of new, duplicate and missing directories first. In both modes, projects whose directory does not exist on this computer are skipped. **Merge** adds new projects, keeps existing ones and skips paths that are already registered; **Replace** swaps the whole catalog after confirmation and saves a backup of the previous `projects.json` next to it (`projects.json.bak-<UTC timestamp>`). Imports accept files up to 10 MiB and 10,000 projects, and exports refuse catalogs beyond these limits, so every export can be imported again; paths stay local, no project files are copied.
+
+**Replace** applies exactly what the preview showed. If the project list or the imported folders changed after the preview (a project was added in another window, a folder appeared or disappeared), nothing is replaced: the dialog shows the updated numbers and asks you to confirm again. A preview expires after 10 minutes; import the file again to continue.
 
 ### Keyboard shortcuts
 
@@ -141,7 +143,7 @@ Use **Export projects…** and **Import projects…** in the toolbar's **⋯** m
 
 ## Configuration
 
-ProjectHub follows the [XDG Base Directory Specification](https://specifications.freedesktop.org/basedir-spec/latest/): its files live in `$XDG_CONFIG_HOME/projecthub/`, which is `~/.config/projecthub/` by default. Both files are created with defaults on the first launch, are readable only by you (mode `0600`) and are written atomically. A corrupted or unsupported file is reported and never overwritten.
+ProjectHub follows the [XDG Base Directory Specification](https://specifications.freedesktop.org/basedir-spec/latest/): its files live in `$XDG_CONFIG_HOME/projecthub/`, which is `~/.config/projecthub/` by default. Both files are created with defaults on the first launch, are readable only by you (mode `0600`) and are written atomically. A corrupted or unsupported file — including valid JSON of the wrong shape, such as `projects.json` without a `projects` array — is reported and never overwritten. If the new file is in place but the directory could not be flushed to disk, the change is kept and ProjectHub shows a warning that it was not confirmed on disk. The catalog holds at most 10,000 projects.
 
 Most options are available in **Preferences** (the gear icon). `settings.json` contains:
 
@@ -186,7 +188,7 @@ sudo apt install build-essential pkg-config git libgtk-4-dev libwebkitgtk-6.0-de
   dpkg-dev desktop-file-utils appstream lintian
 ```
 
-Then install Go 1.26+, Node.js 22+ (with npm), and the Go-based tools:
+Then install Go 1.26+, Node.js 22+ (with npm), and the Go-based tools. `go.mod` sets `toolchain go1.27.5`, the first release without known standard-library vulnerabilities for ProjectHub: with an older Go, the `go` command downloads and uses Go 1.27.5 automatically (unless `GOTOOLCHAIN=local` is set), and CI fails when `govulncheck` finds a vulnerable standard library in the packaged binary.
 
 ```bash
 go install github.com/go-task/task/v3/cmd/task@v3.54.0
@@ -263,6 +265,8 @@ The Go backend owns everything that touches the system: files, processes and Git
 - **An installed editor or terminal shows as "not found".** Set its executable in Preferences; see [Custom executable paths](#custom-executable-paths).
 - **Ghostty opens in the wrong directory.** Forwarding the working directory to a running Ghostty needs Ghostty 1.3 or later.
 - **`settings.json` or `projects.json` cannot be loaded.** ProjectHub shows the error and does not overwrite the file. Fix the JSON or restore a backup, then restart ProjectHub.
+- **Log messages are too short to diagnose a problem.** Warnings on standard error name only the kind of failure (for example *permission denied*) and leave out file paths and configuration values. Start ProjectHub with `PROJECTHUB_DEBUG=1 projecthub` to log the full error messages.
+- **A project on a network mount opens slowly or shows as missing.** Directory checks give up after 2 seconds; an unresponsive mount is shown as inaccessible, and opening a project whose directory does not answer reports that it did not respond instead of waiting.
 - **The window stays blank inside a container or VM sandbox.** WebKitGTK runs its web content in a bubblewrap sandbox, which needs unprivileged user namespaces. Ubuntu desktops allow them; restricted containers may not.
 - **No icon when running `bin/projecthub` from a checkout.** GNOME takes the icon from an installed desktop entry. Install the `.deb`, or run `task install:desktop`.
 
