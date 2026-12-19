@@ -47,4 +47,4 @@ If a step fails, nothing is published. Fix the problem, delete the tag (`git pus
 
 ## Reproducibility
 
-Package contents are reproducible for a given commit and toolchain: the Go binary is built with `-trimpath`, frontend dependencies are installed with `npm ci`, documentation is compressed with `gzip -n`, and file timestamps come from `SOURCE_DATE_EPOCH` (the commit time). CI pins the Go minor version, Node.js major version, Task, Wails CLI and golangci-lint versions, and GitHub Actions by commit SHA.
+Package contents are reproducible for a given commit and toolchain: the Go binary is built with `-trimpath`, frontend dependencies are installed with `npm ci`, documentation is compressed with `gzip -n`, and file timestamps come from `SOURCE_DATE_EPOCH` (the commit time). CI builds with the exact Go release named by the `toolchain` directive in `go.mod` (setup-go reads it with `go-version-file`), and pins the Node.js major version, Task, Wails CLI and golangci-lint versions, and GitHub Actions by commit SHA.
